@@ -4,9 +4,15 @@ import { io } from 'socket.io-client';
 import assert from 'node:assert/strict';
 
 const PORT = 3999;
-const URL = `http://localhost:${PORT}`;
-const server = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT }, stdio: ['ignore', 'pipe', 'inherit'] });
-await new Promise((res) => server.stdout.on('data', (d) => d.toString().includes('running') && res()));
+const RULE_PORT = 3998;
+let URL = `http://localhost:${RULE_PORT}`;
+const boot = (port, env = {}) => {
+  const p = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT: port, ...env }, stdio: ['ignore', 'pipe', 'inherit'] });
+  return new Promise((res) => p.stdout.on('data', (d) => d.toString().includes('running') && res(p)));
+};
+// real rules (all 10 teams needed) for one check; MIN_TEAMS=1 so the main flow can run with 2 players
+const ruleServer = await boot(RULE_PORT);
+const server = await boot(PORT, { MIN_TEAMS: '1' });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function client(token) {
@@ -29,6 +35,19 @@ let passed = 0;
 const ok = (name) => { passed++; console.log('  ✓', name); };
 
 try {
+  {
+    const h = await client('tokenRULEhostxxxxx');
+    const r = await h.call('room:create', { name: 'Host', token: h.token });
+    assert.ok((await h.call('team:pick', { teamId: 'CSK' })).ok);
+    const refused = await h.call('start');
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /All 10 teams/);
+    assert.equal(h.state?.minTeams ?? 10, 10);
+    h.disconnect();
+    ok(`host cannot start before all 10 teams join (room ${r.code})`);
+  }
+  URL = `http://localhost:${PORT}`;
+
   const a = await client('tokenAAAAAAAAAAAA');
   const b = await client('tokenBBBBBBBBBBBB');
 
@@ -163,4 +182,5 @@ try {
   process.exitCode = 1;
 } finally {
   server.kill();
+  ruleServer.kill();
 }

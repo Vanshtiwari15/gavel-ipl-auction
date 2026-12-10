@@ -263,37 +263,53 @@
   };
   document.addEventListener('pointerdown', () => { if (!ac && !muted) tone(1, 0.001, 'sine', 0.0001); }, { once: true });
 
-  // ---------- stadium tune: loops on the home page and in the lobby, fades out when the auction starts ----------
-  const tune = new Audio('/audio/stadium.mp3');
-  tune.loop = true;
-  tune.preload = 'auto';
+  // ---------- music: home page tune, lobby tune; both fade out when the auction starts ----------
+  // Tracks come from the server (D.audio): public/audio/stadium.mp3 and public/audio/lobby.*
   const TUNE_VOL = 0.55;
-  let fadeTimer = null;
-  const wantTune = () => !muted && (view === 'home' || view === 'lobby');
-  function syncTune() {
-    if (wantTune()) {
-      clearInterval(fadeTimer);
-      fadeTimer = null;
-      tune.volume = TUNE_VOL;
-      // Browsers block sound until the first tap/click/key on the page; we retry on each interaction.
-      if (tune.paused) tune.play().catch(() => {});
-    } else if (!tune.paused && !fadeTimer) {
-      let steps = 0;
-      fadeTimer = setInterval(() => {
-        tune.volume = Math.max(0, tune.volume - 0.05);
-        // iOS ignores volume changes, so also stop after a fixed number of steps
-        if (tune.volume <= 0.01 || ++steps >= 14) {
-          clearInterval(fadeTimer);
-          fadeTimer = null;
-          tune.pause();
-          tune.currentTime = 0;
-        }
-      }, 60);
+  const tracks = new Map(); // src -> Audio
+  function track(src) {
+    if (!tracks.has(src)) {
+      const a = new Audio(src);
+      a.loop = true;
+      a.preload = 'auto';
+      tracks.set(src, a);
     }
+    return tracks.get(src);
+  }
+  function wantedSrc() {
+    if (muted || !D || !D.audio) return null;
+    if (view === 'home') return D.audio.home;
+    if (view === 'lobby') return D.audio.lobby;
+    return null; // auction & results: no music
+  }
+  function fadeOut(a) {
+    if (a.paused || a._fade) return;
+    let steps = 0;
+    a._fade = setInterval(() => {
+      a.volume = Math.max(0, a.volume - 0.05);
+      // iOS ignores volume changes, so also stop after a fixed number of steps
+      if (a.volume <= 0.01 || ++steps >= 14) {
+        clearInterval(a._fade);
+        a._fade = null;
+        a.pause();
+        a.currentTime = 0;
+      }
+    }, 60);
+  }
+  function syncTune() {
+    const src = wantedSrc();
+    for (const [s, a] of tracks) if (s !== src) fadeOut(a);
+    if (!src) return;
+    const a = track(src);
+    clearInterval(a._fade);
+    a._fade = null;
+    a.volume = TUNE_VOL;
+    // Browsers block sound until the first tap/click/key on the page; we retry on each interaction.
+    if (a.paused) a.play().catch(() => {});
   }
   ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, syncTune, { passive: true }));
 
-  const credits = () => `<footer class="credits">Made by <b>Vansh Tiwari</b> · Tested by <b>Ashutosh Pandey</b></footer>`;
+  const credits = (cls = '') => `<div class="credit-pill ${cls}"><span class="spark">✦</span> Made by <b>Vansh Tiwari</b> and <b>Ashutosh Pandey</b></div>`;
 
   // ---------- views ----------
   function render(prev) {
@@ -308,6 +324,7 @@
     return `
       <header class="topbar">
         <a class="logo" href="/" data-home>GAVEL<span>.</span></a>
+        ${credits('in-bar')}
         ${extra || '<div class="spacer"></div>'}
         <button class="code-pill" id="codePill" title="Copy invite link">${esc(S.code)} <span>⧉</span></button>
         <button class="icon-btn" id="muteBtn" title="Sound on/off">${muted ? '🔇' : '🔊'}</button>
@@ -351,7 +368,7 @@
     $('#app').innerHTML = `
       <div class="home">
         <div>
-          <a class="logo" href="/">GAVEL<span>.</span></a>
+          <div class="home-brand"><a class="logo" href="/">GAVEL<span>.</span></a>${credits()}</div>
           <h1>The IPL mock auction<br /><em>for your group chat.</em></h1>
           <p class="lede">Grab a franchise, fight over Bumrah, overpay for an uncapped kid. Live bidding with real purse and overseas rules — no sign-up, works on any phone.</p>
           <div class="steps">
@@ -372,7 +389,6 @@
           <p class="err" id="homeErr"></p>
           ${!code && last ? `<div class="rejoin">Were you in a game? <button type="button" id="rejoinBtn">Rejoin ${esc(last)}</button></div>` : ''}
         </form>
-        ${credits()}
       </div>
       <button class="icon-btn home-mute" id="homeMute" title="Music on/off">${muted ? '🔇' : '🔊'}</button>`;
     $('#homeMute').onclick = () => {
@@ -477,6 +493,7 @@
       $('#app').innerHTML = `
         ${topbar()}
         <main class="lobby">
+          <div class="credit-row">${credits()}</div>
           <div class="main-col">
             <section class="panel invite">
               <div>
@@ -513,8 +530,7 @@
             </section>
             <section class="panel chat-panel">${chatHTML()}</section>
           </div>
-        </main>
-        ${credits()}`;
+        </main>`;
       bindTopbar();
       bindChat();
       $('#copyLink').onclick = copyInvite;
@@ -573,13 +589,15 @@
 
     const owners = S.members.filter((m) => m.teamId).length;
     const total = D.teams.length;
+    const need = S.minTeams || total;
+    const ready = owners >= need;
     const auto = S.autoStartAt
       ? `<div class="autostart">🔥 All ${total} teams are in! Auction starts in <b id="autoSec">${Math.max(0, Math.ceil((S.autoStartAt - (Date.now() + offset)) / 1000))}</b>s</div>`
-      : `<div class="hint">${owners}/${total} teams picked · the auction starts by itself when all ${total} are taken</div>`;
+      : `<div class="team-count"><b>${owners}/${total}</b> teams joined${ready ? '' : ` · waiting for ${need - owners} more`}<div class="bar"><i style="width:${(owners / total) * 100}%"></i></div></div>`;
     $('#startBox').innerHTML = host
-      ? `${auto}<button class="btn primary big" id="startBtn" ${owners ? '' : 'disabled'}>🔨 ${S.autoStartAt ? 'Start now' : 'Start auction'}</button>
-         <div class="hint">${owners ? `Or start now with ${owners} team${owners > 1 ? 's' : ''}. Late joiners can still grab a free team mid-auction.` : 'Pick a team to get started.'}</div>`
-      : `${auto}${S.autoStartAt ? '' : `<div class="hint">⏳ Or wait for <b>${esc(memberById(S.hostId)?.name || 'host')}</b> to start the auction…</div>`}`;
+      ? `${auto}<button class="btn primary big" id="startBtn" ${ready ? '' : 'disabled'}>🔨 ${S.autoStartAt ? 'Start now' : 'Start auction'}</button>
+         <div class="hint">${ready ? 'Everyone is in — start whenever you are ready.' : `The auction can start once all ${need} teams have joined. Share the invite link!`}</div>`
+      : `${auto}${S.autoStartAt ? '' : `<div class="hint">⏳ The auction starts when all ${need} teams have joined.</div>`}`;
     if ($('#startBtn')) $('#startBtn').onclick = () => emit('start');
   }
 
@@ -979,8 +997,7 @@
             </div>`;
           }).join('') || '<div class="empty">No teams took part</div>'}
         </section>
-      </main>
-      ${credits()}`;
+      </main>`;
     bindTopbar();
     $('#copySummary').onclick = () => {
       const lines = [`🏏 IPL Mock Auction — Room ${S.code}`, ''];

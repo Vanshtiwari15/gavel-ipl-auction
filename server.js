@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
@@ -22,9 +23,22 @@ const PUBLIC = path.join(__dirname, 'public');
 // no-cache = browsers revalidate (cheap 304s), so a redeploy reaches every player immediately
 app.use(express.static(PUBLIC, { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 app.get('/healthz', (_req, res) => res.send('ok'));
+// Music: public/audio/stadium.mp3 on the home page; public/audio/lobby.<mp3|m4a|ogg|...> in the lobby
+// (falls back to the stadium tune when there is no lobby file).
+function audioTracks() {
+  const dir = path.join(PUBLIC, 'audio');
+  let files = [];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {}
+  const lobby = files.find((f) => /^lobby\.(mp3|m4a|aac|ogg|opus|wav|webm)$/i.test(f));
+  const home = '/audio/stadium.mp3';
+  return { home, lobby: lobby ? `/audio/${lobby}` : home };
+}
+
 app.get('/api/data', (_req, res) => {
-  res.set('Cache-Control', 'public, max-age=300');
-  res.json({ teams: TEAMS, sets: SETS, players: PLAYERS, defaults: DEFAULT_SETTINGS, options: SETTING_OPTIONS });
+  res.set('Cache-Control', 'no-cache');
+  res.json({ teams: TEAMS, sets: SETS, players: PLAYERS, defaults: DEFAULT_SETTINGS, options: SETTING_OPTIONS, audio: audioTracks() });
 });
 app.get('/room/:code', (_req, res) => res.sendFile(path.join(PUBLIC, 'index.html')));
 

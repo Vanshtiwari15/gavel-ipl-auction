@@ -10,6 +10,9 @@ const QUICK_SKIP_MS = 1200; // reveal time when nobody could have bid
 const FIRST_BID_BONUS_MS = 5000; // extra time to read a new player card
 const HOST_HANDOVER_MS = 20000; // host away this long -> someone else becomes host
 const AUTO_START_MS = 10000; // countdown once all 10 franchises are taken
+// Teams that must be picked before the host can start. Rule: all 10.
+// (Set the MIN_TEAMS environment variable to allow smaller games, e.g. MIN_TEAMS=2.)
+const MIN_TEAMS = Math.max(1, Math.min(TEAM_IDS.length, Number(process.env.MIN_TEAMS) || TEAM_IDS.length));
 const CHAT_KEEP = 60;
 
 const SETTING_OPTIONS = {
@@ -256,6 +259,8 @@ class Room {
 
   start(m) {
     if (!this.isHost(m)) return 'Only the host can start';
+    const owners = [...this.members.values()].filter((x) => x.teamId).length;
+    if (owners < MIN_TEAMS) return `All ${MIN_TEAMS} teams must join first (${owners}/${MIN_TEAMS} picked)`;
     return this.startGame();
   }
 
@@ -524,6 +529,7 @@ class Room {
       paused: this.paused,
       pauseReason: this.pauseReason,
       autoStartAt: this.autoStartAt || null,
+      minTeams: MIN_TEAMS,
       serverNow: Date.now(),
       members: [...this.members.values()].map((m) => ({
         id: m.id,
