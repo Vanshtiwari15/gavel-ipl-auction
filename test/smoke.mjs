@@ -137,7 +137,26 @@ try {
   assert.equal(b2.state.teams.find((t) => t.id === 'MI').ownerId, bId);
   ok('new auction keeps players and their teams');
 
-  for (const s of [a, b2, c]) s.disconnect();
+  // all 10 franchises taken -> countdown; a team freed -> cancelled; refilled -> auto-starts
+  const rest = ['KKR', 'SRH', 'RR', 'DC', 'PBKS', 'GT', 'LSG'];
+  const extra = [];
+  for (const [i, team] of rest.entries()) {
+    const s = await client(`tokenEXTRA${i}xxxxxxx`);
+    assert.ok((await s.call('room:join', { code, name: `P${i}`, token: s.token })).ok);
+    assert.ok((await s.call('team:pick', { teamId: team })).ok);
+    extra.push(s);
+  }
+  await until(() => a.state.autoStartAt);
+  assert.equal(a.state.phase, 'lobby');
+  ok('all 10 teams picked starts a countdown');
+  assert.ok((await extra[0].call('team:release')).ok);
+  await until(() => !a.state.autoStartAt);
+  ok('freeing a team cancels the countdown');
+  assert.ok((await extra[0].call('team:pick', { teamId: 'KKR' })).ok);
+  await until(() => a.state.phase === 'auction', 14000);
+  ok('auction auto-starts when the countdown ends');
+
+  for (const s of [a, b2, c, ...extra]) s.disconnect();
   console.log(`\n${passed} checks passed`);
 } catch (e) {
   console.error('\nFAILED after', passed, 'checks:', e);

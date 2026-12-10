@@ -9,6 +9,7 @@ const REVEAL_MS = 2800; // how long SOLD / UNSOLD stays on screen
 const QUICK_SKIP_MS = 1200; // reveal time when nobody could have bid
 const FIRST_BID_BONUS_MS = 5000; // extra time to read a new player card
 const HOST_HANDOVER_MS = 20000; // host away this long -> someone else becomes host
+const AUTO_START_MS = 10000; // countdown once all 10 franchises are taken
 const CHAT_KEEP = 60;
 
 const SETTING_OPTIONS = {
@@ -68,6 +69,7 @@ class Room {
 
   resetGame() {
     this.clearTimer();
+    this.cancelAutoStart();
     this.phase = 'lobby';
     this.teams = {};
     for (const id of TEAM_IDS) this.teams[id] = { id, purse: this.settings.purse, squad: [] };
@@ -84,7 +86,32 @@ class Room {
 
   destroy() {
     this.clearTimer();
+    this.cancelAutoStart();
     clearTimeout(this.hostTimer);
+  }
+
+  // When every franchise has an owner, start the auction automatically after a short countdown.
+  // The host can still start earlier with fewer teams.
+  checkAutoStart() {
+    const full = this.phase === 'lobby' && TEAM_IDS.every((id) => this.ownerOf(id));
+    if (full && !this.autoStartAt) {
+      this.autoStartAt = Date.now() + AUTO_START_MS;
+      this.autoTimer = setTimeout(() => {
+        this.autoTimer = null;
+        this.autoStartAt = null;
+        if (this.phase === 'lobby') this.startGame();
+      }, AUTO_START_MS);
+      this.system(`All ${TEAM_IDS.length} teams are in! The auction starts in ${AUTO_START_MS / 1000} seconds…`);
+    } else if (!full && this.autoStartAt) {
+      this.cancelAutoStart();
+      this.system('Auto-start paused — a team is free again');
+    }
+  }
+
+  cancelAutoStart() {
+    clearTimeout(this.autoTimer);
+    this.autoTimer = null;
+    this.autoStartAt = null;
   }
 
   clearTimer() {
@@ -174,6 +201,7 @@ class Room {
       this.system(`${m.name} joined the auction as ${teamId}`);
       if (this.paused && this.pauseReason === 'Everyone disconnected') this.pauseReason = 'Waiting for host to resume';
     }
+    this.checkAutoStart();
     this.touch();
     this.emit();
   }
@@ -181,6 +209,7 @@ class Room {
   releaseTeam(m) {
     if (this.phase !== 'lobby') return 'You can only change teams in the lobby';
     m.teamId = null;
+    this.checkAutoStart();
     this.emit();
   }
 
@@ -208,6 +237,7 @@ class Room {
       }
     }
     this.system(`${target.name} was removed by the host`);
+    this.checkAutoStart();
     this.emit();
   }
 
@@ -218,6 +248,7 @@ class Room {
       this.hostId = next ? next.id : null;
     }
     this.system(`${m.name} left the room`);
+    this.checkAutoStart();
     this.emit();
   }
 
@@ -225,9 +256,14 @@ class Room {
 
   start(m) {
     if (!this.isHost(m)) return 'Only the host can start';
+    return this.startGame();
+  }
+
+  startGame() {
     if (this.phase !== 'lobby') return 'Already started';
     const owners = [...this.members.values()].filter((x) => x.teamId);
     if (owners.length < 1) return 'At least one player must pick a team';
+    this.cancelAutoStart();
 
     const sets = SETS.filter((s) => this.settings.pool === 'full' || s.quick);
     this.queue = [];
@@ -487,6 +523,7 @@ class Room {
       round: this.round,
       paused: this.paused,
       pauseReason: this.pauseReason,
+      autoStartAt: this.autoStartAt || null,
       serverNow: Date.now(),
       members: [...this.members.values()].map((m) => ({
         id: m.id,

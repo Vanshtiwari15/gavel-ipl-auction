@@ -13,6 +13,19 @@
   };
   const increment = (a) => (a < 100 ? 5 : a < 200 ? 10 : a < 300 ? 20 : 25);
   const initials = (n) => n.split(/\s+/).filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
+  // Player portrait over the initials; if the image fails to load, the initials show instead.
+  const photoImg = (p) =>
+    p.photo
+      ? `<img src="${esc(p.photo)}" alt="${esc(p.name)}" referrerpolicy="no-referrer" onerror="this.parentNode.classList.remove('has-photo');this.remove()">`
+      : '';
+  const preloaded = new Set();
+  const preloadPhoto = (p) => {
+    if (!p.photo || preloaded.has(p.photo)) return;
+    preloaded.add(p.photo);
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    img.src = p.photo;
+  };
 
   const ROLE = {
     BAT: { label: 'Batter', icon: '🏏', color: '#5b8cff' },
@@ -250,12 +263,45 @@
   };
   document.addEventListener('pointerdown', () => { if (!ac && !muted) tone(1, 0.001, 'sine', 0.0001); }, { once: true });
 
+  // ---------- stadium tune: loops on the home page and in the lobby, fades out when the auction starts ----------
+  const tune = new Audio('/audio/stadium.mp3');
+  tune.loop = true;
+  tune.preload = 'auto';
+  const TUNE_VOL = 0.55;
+  let fadeTimer = null;
+  const wantTune = () => !muted && (view === 'home' || view === 'lobby');
+  function syncTune() {
+    if (wantTune()) {
+      clearInterval(fadeTimer);
+      fadeTimer = null;
+      tune.volume = TUNE_VOL;
+      // Browsers block sound until the first tap/click/key on the page; we retry on each interaction.
+      if (tune.paused) tune.play().catch(() => {});
+    } else if (!tune.paused && !fadeTimer) {
+      let steps = 0;
+      fadeTimer = setInterval(() => {
+        tune.volume = Math.max(0, tune.volume - 0.05);
+        // iOS ignores volume changes, so also stop after a fixed number of steps
+        if (tune.volume <= 0.01 || ++steps >= 14) {
+          clearInterval(fadeTimer);
+          fadeTimer = null;
+          tune.pause();
+          tune.currentTime = 0;
+        }
+      }, 60);
+    }
+  }
+  ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, syncTune, { passive: true }));
+
+  const credits = () => `<footer class="credits">Made by <b>Vansh Tiwari</b> · Tested by <b>Ashutosh Pandey</b></footer>`;
+
   // ---------- views ----------
   function render(prev) {
     if (!S) return renderHome();
     if (S.phase === 'lobby') renderLobby();
     else if (S.phase === 'auction') renderAuction(prev);
     else renderResults();
+    syncTune();
   }
 
   function topbar(extra = '') {
@@ -275,6 +321,7 @@
       muted = !muted;
       localStorage.gavelMuted = muted ? '1' : '0';
       $('#muteBtn').textContent = muted ? '🔇' : '🔊';
+      syncTune();
     };
     $('#leaveBtn').onclick = async () => {
       if (!confirm('Leave this room? Your team will be freed up.')) return;
@@ -325,7 +372,15 @@
           <p class="err" id="homeErr"></p>
           ${!code && last ? `<div class="rejoin">Were you in a game? <button type="button" id="rejoinBtn">Rejoin ${esc(last)}</button></div>` : ''}
         </form>
-      </div>`;
+        ${credits()}
+      </div>
+      <button class="icon-btn home-mute" id="homeMute" title="Music on/off">${muted ? '🔇' : '🔊'}</button>`;
+    $('#homeMute').onclick = () => {
+      muted = !muted;
+      localStorage.gavelMuted = muted ? '1' : '0';
+      $('#homeMute').textContent = muted ? '🔇' : '🔊';
+      syncTune();
+    };
 
     const getName = () => {
       const n = $('#nameIn').value.trim();
@@ -366,6 +421,7 @@
       else $('#createBtn').click();
     };
     if (!$('#nameIn').value) $('#nameIn').focus();
+    syncTune();
   }
 
   function showHomeError(msg) {
@@ -457,7 +513,8 @@
             </section>
             <section class="panel chat-panel">${chatHTML()}</section>
           </div>
-        </main>`;
+        </main>
+        ${credits()}`;
       bindTopbar();
       bindChat();
       $('#copyLink').onclick = copyInvite;
@@ -515,10 +572,14 @@
     });
 
     const owners = S.members.filter((m) => m.teamId).length;
+    const total = D.teams.length;
+    const auto = S.autoStartAt
+      ? `<div class="autostart">🔥 All ${total} teams are in! Auction starts in <b id="autoSec">${Math.max(0, Math.ceil((S.autoStartAt - (Date.now() + offset)) / 1000))}</b>s</div>`
+      : `<div class="hint">${owners}/${total} teams picked · the auction starts by itself when all ${total} are taken</div>`;
     $('#startBox').innerHTML = host
-      ? `<button class="btn primary big" id="startBtn" ${owners ? '' : 'disabled'}>🔨 Start auction</button>
-         <div class="hint">${owners ? `${owners} team${owners > 1 ? 's' : ''} ready. Late joiners can still grab a free team mid-auction.` : 'Pick a team to get started.'}</div>`
-      : `<div class="hint">⏳ Waiting for <b>${esc(memberById(S.hostId)?.name || 'host')}</b> to start the auction…</div>`;
+      ? `${auto}<button class="btn primary big" id="startBtn" ${owners ? '' : 'disabled'}>🔨 ${S.autoStartAt ? 'Start now' : 'Start auction'}</button>
+         <div class="hint">${owners ? `Or start now with ${owners} team${owners > 1 ? 's' : ''}. Late joiners can still grab a free team mid-auction.` : 'Pick a team to get started.'}</div>`
+      : `${auto}${S.autoStartAt ? '' : `<div class="hint">⏳ Or wait for <b>${esc(memberById(S.hostId)?.name || 'host')}</b> to start the auction…</div>`}`;
     if ($('#startBtn')) $('#startBtn').onclick = () => emit('start');
   }
 
@@ -617,7 +678,7 @@
             <span class="eyebrow">#${player.id}</span>
           </div>
           <div class="pc-body">
-            <div class="avatar">${esc(initials(player.name))}<span class="ri">${r.icon}</span></div>
+            <div class="avatar ${player.photo ? 'has-photo' : ''}">${esc(initials(player.name))}${photoImg(player)}<span class="ri">${r.icon}</span></div>
             <div>
               <div class="pname">${esc(player.name)}</div>
               <div class="meta">
@@ -677,7 +738,8 @@
     $('#upcoming').innerHTML = S.upcoming.length
       ? S.upcoming.map((id) => {
           const p = P.get(id);
-          return `<div class="up"><b>${ROLE[p.role].icon} ${esc(p.name)}</b><span>${money(p.base)} · ${p.overseas ? '✈ ' + esc(p.country) : 'IND'}</span></div>`;
+          preloadPhoto(p);
+          return `<div class="up">${p.photo ? `<img class="up-ph" src="${esc(p.photo)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}<div class="up-t"><b>${ROLE[p.role].icon} ${esc(p.name)}</b><span>${money(p.base)} · ${p.overseas ? '✈ ' + esc(p.country) : 'IND'}</span></div></div>`;
         }).join('')
       : `<div class="empty">${S.round === 'main' && S.settings.accelerated ? 'Accelerated round comes next' : 'Last player!'}</div>`;
 
@@ -775,6 +837,11 @@
   const CIRC = 2 * Math.PI * 52;
   function tick() {
     requestAnimationFrame(tick);
+    if (view === 'lobby' && S && S.autoStartAt) {
+      const el = $('#autoSec');
+      const s = String(Math.max(0, Math.ceil((S.autoStartAt - (Date.now() + offset)) / 1000)));
+      if (el && el.textContent !== s) el.textContent = s;
+    }
     if (view !== 'auction' || !S || !S.current) return;
     const c = S.current;
     const ring = $('#ring');
@@ -912,7 +979,8 @@
             </div>`;
           }).join('') || '<div class="empty">No teams took part</div>'}
         </section>
-      </main>`;
+      </main>
+      ${credits()}`;
     bindTopbar();
     $('#copySummary').onclick = () => {
       const lines = [`🏏 IPL Mock Auction — Room ${S.code}`, ''];

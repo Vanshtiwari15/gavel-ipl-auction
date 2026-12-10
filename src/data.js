@@ -243,6 +243,14 @@ const RAW = [
   ['Vignesh Puthur', 'SPIN', 'IND', 30, 'UC'],
 ];
 
+// Player portraits (Wikipedia / Wikimedia Commons). Regenerate with: node scripts/fetch-photos.mjs
+let PHOTOS = {};
+try {
+  PHOTOS = require('./photos.json');
+} catch {
+  PHOTOS = {};
+}
+
 const PLAYERS = RAW.map(([name, role, country, base, set], i) => ({
   id: i + 1,
   name,
@@ -251,6 +259,7 @@ const PLAYERS = RAW.map(([name, role, country, base, set], i) => ({
   base,
   set,
   overseas: country !== 'IND',
+  photo: PHOTOS[name] || null,
 }));
 
 const PLAYER_BY_ID = new Map(PLAYERS.map((p) => [p.id, p]));
