@@ -175,6 +175,22 @@ h3 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: v
 .credit-pill .spark { color: var(--gold); font-size: 11px; }
 .home-brand { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 28px; }
 .home-brand .logo { margin-bottom: 0; }
+.splash {
+  position: fixed; inset: 0; z-index: 95; display: grid; place-items: center; padding: 24px;
+  background:
+    radial-gradient(700px 400px at 50% 30%, rgba(246,195,67,.16), transparent 70%),
+    rgba(5,8,18,.94);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  transition: opacity .35s ease;
+}
+.splash.out { opacity: 0; pointer-events: none; }
+.splash-card { width: min(380px, 100%); display: grid; gap: 14px; justify-items: center; text-align: center; animation: cardIn .5s cubic-bezier(.2,.9,.3,1.2); }
+.splash-card .logo { font-size: 64px; }
+.splash-sub { color: var(--muted); font-weight: 700; letter-spacing: .2em; text-transform: uppercase; font-size: 12px; margin-bottom: 10px; }
+.splash-card .btn.big { font-size: 19px; padding: 17px 22px; animation: glow 1.2s ease-in-out infinite alternate; }
+.splash-muted { background: none; border: 0; color: var(--muted); font-size: 13px; text-decoration: underline; padding: 4px; }
+.splash-card .credit-pill { margin-top: 18px; }
+
 .credit-row { display: none; grid-column: 1 / -1; justify-content: center; }
 @media (max-width: 1100px) {
   .credit-pill.in-bar { display: none; }

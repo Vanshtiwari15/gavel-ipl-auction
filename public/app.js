@@ -309,6 +309,40 @@
   }
   ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, syncTune, { passive: true }));
 
+  // Browsers only allow sound after the visitor taps the page once, so the first screen is a
+  // "tap to enter" splash: that tap starts the music immediately.
+  function showSplash() {
+    if (muted || $('#splash')) return;
+    const el = document.createElement('div');
+    el.id = 'splash';
+    el.className = 'splash';
+    el.innerHTML = `
+      <div class="splash-card">
+        <div class="logo">GAVEL<span>.</span></div>
+        <div class="splash-sub">IPL Mock Auction</div>
+        <button class="btn primary big" id="enterBtn">🔊 Tap to enter</button>
+        <button class="splash-muted" id="enterMuted">Enter without sound</button>
+        ${credits()}
+      </div>`;
+    document.body.appendChild(el);
+    const close = () => {
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 350);
+    };
+    $('#enterBtn').onclick = () => {
+      syncTune(); // runs inside the tap, so the browser lets the music start right away
+      close();
+    };
+    $('#enterMuted').onclick = () => {
+      muted = true;
+      localStorage.gavelMuted = '1';
+      const b = $('#muteBtn') || $('#homeMute');
+      if (b) b.textContent = '🔇';
+      syncTune();
+      close();
+    };
+  }
+
   const credits = (cls = '') => `<div class="credit-pill ${cls}"><span class="spark">✦</span> Made by <b>Vansh Tiwari</b> and <b>Ashutosh Pandey</b></div>`;
 
   // ---------- views ----------
@@ -1023,6 +1057,12 @@
       D.players.forEach((p) => P.set(p.id, p));
       D.teams.forEach((t) => T.set(t.id, t));
       D.sets.forEach((s) => SETNAME.set(s.id, s.name));
+      // start downloading the music now so it plays the instant the visitor taps
+      if (D.audio) {
+        track(D.audio.home);
+        track(D.audio.lobby);
+      }
+      showSplash();
       const m = location.pathname.match(/^\/room\/([A-Za-z]{6})/);
       if (m && localStorage.gavelName) {
         roomCode = m[1].toUpperCase();
