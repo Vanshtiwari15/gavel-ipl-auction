@@ -1,0 +1,516 @@
+// A single auction room. The server is the only source of truth: it owns the
+// clock, validates every bid and broadcasts full state snapshots, so a client
+// that lags, refreshes or reconnects can never desync or freeze the game.
+
+const crypto = require('crypto');
+const { TEAM_IDS, SETS, PLAYERS, PLAYER_BY_ID } = require('./data');
+
+const REVEAL_MS = 2800; // how long SOLD / UNSOLD stays on screen
+const QUICK_SKIP_MS = 1200; // reveal time when nobody could have bid
+const FIRST_BID_BONUS_MS = 5000; // extra time to read a new player card
+const HOST_HANDOVER_MS = 20000; // host away this long -> someone else becomes host
+const CHAT_KEEP = 60;
+
+const SETTING_OPTIONS = {
+  purse: [6000, 9000, 10000, 12000, 15000, 20000],
+  squadMax: [11, 15, 18, 25],
+  overseasMax: [4, 6, 8],
+  bidTimer: [6, 8, 10, 15, 20],
+  pool: ['quick', 'full'],
+  accelerated: [true, false],
+  shuffle: [true, false],
+};
+
+const DEFAULT_SETTINGS = {
+  purse: 12000, // 120 Cr
+  squadMax: 18,
+  overseasMax: 8,
+  bidTimer: 10,
+  pool: 'quick',
+  accelerated: true,
+  shuffle: true,
+};
+
+// Official-style IPL bid increments (lakhs)
+function increment(amount) {
+  if (amount < 100) return 5;
+  if (amount < 200) return 10;
+  if (amount < 300) return 20;
+  return 25;
+}
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+const publicId = () => crypto.randomBytes(6).toString('base64url');
+
+class Room {
+  constructor(code, io) {
+    this.code = code;
+    this.io = io;
+    this.members = new Map(); // secret token -> member
+    this.hostId = null; // public member id
+    this.settings = { ...DEFAULT_SETTINGS };
+    this.chat = [];
+    this.lastActive = Date.now();
+    this.timer = null;
+    this.hostTimer = null;
+    this.resetGame();
+  }
+
+  // ---------- lifecycle ----------
+
+  resetGame() {
+    this.clearTimer();
+    this.phase = 'lobby';
+    this.teams = {};
+    for (const id of TEAM_IDS) this.teams[id] = { id, purse: this.settings.purse, squad: [] };
+    this.queue = [];
+    this.qIndex = -1;
+    this.round = 'main';
+    this.current = null;
+    this.sold = [];
+    this.unsold = [];
+    this.paused = false;
+    this.pauseReason = null;
+    this.pendingNext = false;
+  }
+
+  destroy() {
+    this.clearTimer();
+    clearTimeout(this.hostTimer);
+  }
+
+  clearTimer() {
+    clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  touch() {
+    this.lastActive = Date.now();
+  }
+
+  // ---------- members ----------
+
+  memberByToken(token) {
+    return this.members.get(token);
+  }
+
+  memberById(id) {
+    for (const m of this.members.values()) if (m.id === id) return m;
+    return null;
+  }
+
+  ownerOf(teamId) {
+    for (const m of this.members.values()) if (m.teamId === teamId) return m;
+    return null;
+  }
+
+  join(token, name, socketId) {
+    let m = this.members.get(token);
+    if (!m) {
+      m = { id: publicId(), token, name, teamId: null, sockets: new Set(), joinedAt: Date.now() };
+      this.members.set(token, m);
+    } else if (name) {
+      m.name = name;
+    }
+    m.sockets.add(socketId);
+    if (!this.hostId || !this.memberById(this.hostId)) this.hostId = m.id;
+    this.touch();
+    return m;
+  }
+
+  detach(member, socketId) {
+    member.sockets.delete(socketId);
+    if (member.sockets.size > 0) return;
+    this.touch();
+    // auto-pause if every team owner dropped, so the clock doesn't burn through players
+    if (this.phase === 'auction' && !this.paused && this.connectedOwners().length === 0) {
+      this.doPause('Everyone disconnected');
+    }
+    if (member.id === this.hostId) {
+      clearTimeout(this.hostTimer);
+      this.hostTimer = setTimeout(() => this.handOverHost(), HOST_HANDOVER_MS);
+    }
+    this.emit();
+  }
+
+  handOverHost() {
+    const host = this.memberById(this.hostId);
+    if (host && host.sockets.size > 0) return;
+    const online = [...this.members.values()].filter((m) => m.sockets.size > 0);
+    const next = online.find((m) => m.teamId) || online[0];
+    if (next) {
+      this.hostId = next.id;
+      this.system(`${next.name} is now the host`);
+      this.emit();
+    }
+  }
+
+  connectedOwners() {
+    return [...this.members.values()].filter((m) => m.teamId && m.sockets.size > 0);
+  }
+
+  isHost(m) {
+    return m.id === this.hostId;
+  }
+
+  // ---------- lobby actions ----------
+
+  pickTeam(m, teamId) {
+    if (!TEAM_IDS.includes(teamId)) return 'Unknown team';
+    if (this.phase === 'results') return 'The auction is over';
+    const owner = this.ownerOf(teamId);
+    if (owner && owner !== m) return `${owner.name} already picked ${teamId}`;
+    if (m.teamId && this.phase !== 'lobby') return 'You cannot switch teams mid-auction';
+    m.teamId = teamId;
+    if (this.phase === 'auction') {
+      this.system(`${m.name} joined the auction as ${teamId}`);
+      if (this.paused && this.pauseReason === 'Everyone disconnected') this.pauseReason = 'Waiting for host to resume';
+    }
+    this.touch();
+    this.emit();
+  }
+
+  releaseTeam(m) {
+    if (this.phase !== 'lobby') return 'You can only change teams in the lobby';
+    m.teamId = null;
+    this.emit();
+  }
+
+  updateSettings(m, patch) {
+    if (!this.isHost(m)) return 'Only the host can change settings';
+    if (this.phase !== 'lobby') return 'Settings are locked once the auction starts';
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (SETTING_OPTIONS[k] && SETTING_OPTIONS[k].includes(v)) this.settings[k] = v;
+    }
+    for (const t of Object.values(this.teams)) t.purse = this.settings.purse;
+    this.emit();
+  }
+
+  kick(m, targetId) {
+    if (!this.isHost(m)) return 'Only the host can remove players';
+    const target = this.memberById(targetId);
+    if (!target || target === m) return 'Cannot remove that player';
+    this.members.delete(target.token);
+    for (const sid of target.sockets) {
+      const s = this.io.sockets.sockets.get(sid);
+      if (s) {
+        s.emit('kicked');
+        s.leave(this.code);
+        s.data.code = null;
+      }
+    }
+    this.system(`${target.name} was removed by the host`);
+    this.emit();
+  }
+
+  leave(m) {
+    this.members.delete(m.token);
+    if (m.id === this.hostId) {
+      const next = [...this.members.values()].find((x) => x.sockets.size > 0) || [...this.members.values()][0];
+      this.hostId = next ? next.id : null;
+    }
+    this.system(`${m.name} left the room`);
+    this.emit();
+  }
+
+  // ---------- auction flow ----------
+
+  start(m) {
+    if (!this.isHost(m)) return 'Only the host can start';
+    if (this.phase !== 'lobby') return 'Already started';
+    const owners = [...this.members.values()].filter((x) => x.teamId);
+    if (owners.length < 1) return 'At least one player must pick a team';
+
+    const sets = SETS.filter((s) => this.settings.pool === 'full' || s.quick);
+    this.queue = [];
+    for (const set of sets) {
+      const ids = PLAYERS.filter((p) => p.set === set.id).map((p) => p.id);
+      this.queue.push(...(this.settings.shuffle ? shuffle(ids) : ids));
+    }
+    for (const t of Object.values(this.teams)) {
+      t.purse = this.settings.purse;
+      t.squad = [];
+    }
+    this.phase = 'auction';
+    this.system('The auction has started. Good luck!');
+    this.next();
+  }
+
+  activeTeams() {
+    return [...this.members.values()].filter((x) => x.teamId).map((x) => this.teams[x.teamId]);
+  }
+
+  overseasCount(team) {
+    return team.squad.filter((s) => PLAYER_BY_ID.get(s.playerId).overseas).length;
+  }
+
+  // Why a team cannot bid `amount` on `player`, or null if it can.
+  bidBlocker(team, player, amount) {
+    if (team.squad.length >= this.settings.squadMax) return 'Your squad is full';
+    if (player.overseas && this.overseasCount(team) >= this.settings.overseasMax) return 'Overseas slots full';
+    if (amount > team.purse) return 'Not enough purse';
+    return null;
+  }
+
+  nextBidAmount() {
+    const c = this.current;
+    if (!c) return null;
+    const p = PLAYER_BY_ID.get(c.playerId);
+    return c.bid == null ? p.base : c.bid + increment(c.bid);
+  }
+
+  next() {
+    this.clearTimer();
+    if (this.phase !== 'auction') return;
+    if (this.paused) {
+      this.pendingNext = true;
+      this.emit();
+      return;
+    }
+    const active = this.activeTeams();
+    if (active.length && active.every((t) => t.squad.length >= this.settings.squadMax)) {
+      this.system('Every squad is full');
+      return this.finish();
+    }
+
+    this.qIndex++;
+    if (this.qIndex >= this.queue.length) {
+      if (this.round === 'main' && this.settings.accelerated && this.unsold.length) {
+        this.round = 'accelerated';
+        this.queue = shuffle(this.unsold);
+        this.unsold = [];
+        this.qIndex = 0;
+        this.system(`Accelerated round: ${this.queue.length} unsold players return`);
+        this.event({ type: 'round', round: 'accelerated' });
+      } else {
+        return this.finish();
+      }
+    }
+
+    const player = PLAYER_BY_ID.get(this.queue[this.qIndex]);
+    const now = Date.now();
+    this.current = {
+      playerId: player.id,
+      bid: null,
+      bidder: null,
+      history: [],
+      status: 'bidding',
+      startedAt: now,
+      endsAt: now + this.settings.bidTimer * 1000 + FIRST_BID_BONUS_MS,
+      remaining: null,
+    };
+
+    const anyone = this.activeTeams().some((t) => !this.bidBlocker(t, player, player.base));
+    if (!anyone) {
+      this.finalize(QUICK_SKIP_MS);
+      return;
+    }
+    this.schedule();
+    this.emit();
+  }
+
+  schedule() {
+    this.clearTimer();
+    const ms = Math.max(0, this.current.endsAt - Date.now());
+    this.timer = setTimeout(() => this.finalize(), ms);
+  }
+
+  bid(m, amount) {
+    const c = this.current;
+    if (this.phase !== 'auction' || !c || c.status !== 'bidding') return 'Bidding is closed';
+    if (this.paused) return 'Auction is paused';
+    if (!m.teamId) return 'Pick a team to bid';
+    if (c.bidder === m.teamId) return 'You already hold the highest bid';
+    const min = this.nextBidAmount();
+    amount = Number(amount);
+    if (!Number.isInteger(amount) || amount % 5 !== 0) return 'Invalid amount';
+    if (amount < min) return 'Someone bid first — try again';
+    if (amount > min + 2000) return 'Jump bid too large';
+    const team = this.teams[m.teamId];
+    const player = PLAYER_BY_ID.get(c.playerId);
+    const blocker = this.bidBlocker(team, player, amount);
+    if (blocker) return blocker;
+
+    const now = Date.now();
+    c.bid = amount;
+    c.bidder = m.teamId;
+    c.history.push({ teamId: m.teamId, amount, at: now });
+    c.endsAt = Math.max(c.endsAt, now + this.settings.bidTimer * 1000);
+    this.touch();
+    this.schedule();
+    this.event({ type: 'bid', teamId: m.teamId, amount, playerId: player.id });
+    this.emit();
+  }
+
+  finalize(revealMs = REVEAL_MS) {
+    this.clearTimer();
+    const c = this.current;
+    if (!c || c.status !== 'bidding') return;
+    const player = PLAYER_BY_ID.get(c.playerId);
+    if (c.bidder) {
+      const team = this.teams[c.bidder];
+      team.purse -= c.bid;
+      team.squad.push({ playerId: player.id, price: c.bid });
+      this.sold.push({ playerId: player.id, teamId: c.bidder, price: c.bid, round: this.round });
+      c.status = 'sold';
+      this.event({ type: 'sold', teamId: c.bidder, amount: c.bid, playerId: player.id });
+    } else {
+      this.unsold.push(player.id);
+      c.status = 'unsold';
+      this.event({ type: 'unsold', playerId: player.id });
+    }
+    c.endsAt = null;
+    this.timer = setTimeout(() => this.next(), revealMs);
+    this.emit();
+  }
+
+  finish() {
+    this.clearTimer();
+    this.phase = 'results';
+    this.current = null;
+    this.paused = false;
+    this.pendingNext = false;
+    this.event({ type: 'finished' });
+    this.emit();
+  }
+
+  // ---------- host controls ----------
+
+  doPause(reason) {
+    this.paused = true;
+    this.pauseReason = reason;
+    const c = this.current;
+    if (c && c.status === 'bidding') {
+      c.remaining = Math.max(0, c.endsAt - Date.now());
+      c.endsAt = null;
+      this.clearTimer();
+    }
+  }
+
+  pause(m) {
+    if (!this.isHost(m)) return 'Only the host can pause';
+    if (this.phase !== 'auction' || this.paused) return;
+    this.doPause(`Paused by ${m.name}`);
+    this.emit();
+  }
+
+  resume(m) {
+    if (!this.isHost(m)) return 'Only the host can resume';
+    if (this.phase !== 'auction' || !this.paused) return;
+    this.paused = false;
+    this.pauseReason = null;
+    if (this.pendingNext) {
+      this.pendingNext = false;
+      return this.next();
+    }
+    const c = this.current;
+    if (c && c.status === 'bidding') {
+      c.endsAt = Date.now() + Math.max(c.remaining ?? 0, 4000);
+      c.remaining = null;
+      this.schedule();
+    }
+    this.emit();
+  }
+
+  hammer(m) {
+    if (!this.isHost(m)) return 'Only the host can do that';
+    if (this.current && this.current.status === 'bidding') this.finalize();
+  }
+
+  end(m) {
+    if (!this.isHost(m)) return 'Only the host can end the auction';
+    if (this.phase !== 'auction') return;
+    this.system('The host ended the auction');
+    this.finish();
+  }
+
+  backToLobby(m) {
+    if (!this.isHost(m)) return 'Only the host can do that';
+    if (this.phase !== 'results') return;
+    this.resetGame();
+    this.system('New auction — pick your teams');
+    this.emit();
+  }
+
+  // ---------- chat ----------
+
+  say(m, text) {
+    text = String(text || '').trim().slice(0, 240);
+    if (!text) return;
+    const now = Date.now();
+    if (m.lastChat && now - m.lastChat < 400) return 'Slow down';
+    m.lastChat = now;
+    this.pushChat({ from: m.id, name: m.name, teamId: m.teamId, text, at: now });
+  }
+
+  react(m, emoji) {
+    const allowed = ['🔥', '😂', '😱', '👏', '💸', '🤡'];
+    if (!allowed.includes(emoji)) return;
+    const now = Date.now();
+    if (m.lastReact && now - m.lastReact < 300) return;
+    m.lastReact = now;
+    this.io.to(this.code).emit('react', { emoji, name: m.name, teamId: m.teamId });
+  }
+
+  system(text) {
+    this.pushChat({ system: true, text, at: Date.now() });
+  }
+
+  pushChat(msg) {
+    this.chat.push(msg);
+    if (this.chat.length > CHAT_KEEP) this.chat.shift();
+    this.io.to(this.code).emit('chat', msg);
+  }
+
+  // ---------- broadcast ----------
+
+  event(e) {
+    this.io.to(this.code).emit('evt', e);
+  }
+
+  snapshot() {
+    const owners = {};
+    for (const m of this.members.values()) if (m.teamId) owners[m.teamId] = m.id;
+    return {
+      code: this.code,
+      phase: this.phase,
+      hostId: this.hostId,
+      settings: this.settings,
+      round: this.round,
+      paused: this.paused,
+      pauseReason: this.pauseReason,
+      serverNow: Date.now(),
+      members: [...this.members.values()].map((m) => ({
+        id: m.id,
+        name: m.name,
+        teamId: m.teamId,
+        online: m.sockets.size > 0,
+      })),
+      teams: TEAM_IDS.map((id) => ({ ...this.teams[id], ownerId: owners[id] || null })),
+      current: this.current && {
+        ...this.current,
+        history: this.current.history.slice(-8),
+        nextBid: this.current.status === 'bidding' ? this.nextBidAmount() : null,
+      },
+      qIndex: this.qIndex,
+      qLength: this.queue.length,
+      upcoming: this.phase === 'auction' ? this.queue.slice(this.qIndex + 1, this.qIndex + 6) : [],
+      sold: this.sold,
+      unsold: this.unsold,
+    };
+  }
+
+  emit() {
+    this.io.to(this.code).emit('state', this.snapshot());
+  }
+}
+
+module.exports = { Room, increment, DEFAULT_SETTINGS, SETTING_OPTIONS };
