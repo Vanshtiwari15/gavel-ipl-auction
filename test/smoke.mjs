@@ -72,9 +72,9 @@ try {
   assert.ok((await b.call('team:pick', { teamId: 'MI' })).ok);
   ok('team picking with conflict protection');
 
-  assert.equal((await b.call('settings', { bidTimer: 6 })).ok, false);
-  assert.ok((await a.call('settings', { bidTimer: 6, squadMax: 11, purse: 6000 })).ok);
-  await until(() => b.state.settings.bidTimer === 6 && b.state.teams[0].purse === 6000);
+  assert.equal((await b.call('settings', { bidTimer: 5 })).ok, false);
+  assert.ok((await a.call('settings', { bidTimer: 5, squadMax: 11, purse: 6000 })).ok);
+  await until(() => b.state.settings.bidTimer === 5 && b.state.teams[0].purse === 6000);
   ok('only host can change settings');
 
   assert.equal((await b.call('start')).ok, false);

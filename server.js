@@ -101,6 +101,7 @@ io.on('connection', (socket) => {
     if (!name) return cb({ ok: false, error: 'Enter your name' });
     if (!validToken(p.token)) return cb({ ok: false, error: 'Bad session, refresh the page' });
     const room = new Room(newCode(), io);
+    if (p.bots === true) room.settings.bots = true; // "fill empty teams with bots" ticked on the home page
     rooms.set(room.code, room);
     enter(room, p.token, name, cb);
   });
@@ -140,6 +141,7 @@ io.on('connection', (socket) => {
   on('pause', (r, m) => r.pause(m));
   on('resume', (r, m) => r.resume(m));
   on('hammer', (r, m) => r.hammer(m));
+  on('break:end', (r, m) => r.skipBreak(m));
   on('end', (r, m) => r.end(m));
   on('lobby', (r, m) => r.backToLobby(m));
   on('chat', (r, m, p) => r.say(m, p.text));
