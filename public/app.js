@@ -67,10 +67,19 @@
   const isHost = () => S && S.hostId === you;
   const teamState = (id) => S.teams.find((t) => t.id === id);
   const memberById = (id) => S.members.find((m) => m.id === id);
+  // "🤖 CSK Bot" for computer players, plain name for people
+  const ownerName = (m) => (m ? (m.bot ? '🤖 ' : '') + m.name : '');
   const chip = (id, cls = '') => {
     const t = T.get(id);
     return t ? `<span class="chip ${cls}" style="--c:${t.color};--t:${t.text}">${t.id}</span>` : '';
   };
+  // Round team badge in the franchise colours (no official logos are used).
+  const crest = (id, cls = '') => {
+    const t = T.get(id);
+    return t ? `<span class="crest ${cls}" style="--c:${t.color};--t:${t.text}">${t.id}</span>` : '';
+  };
+  const clock = (at) => (at ? new Date(at - offset).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
+  const GAVEL_SVG = '<svg class="gavel-ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M13.8 2.6l7.6 7.6-2.1 2.1-1.1-1.1-2.8 2.8 1.1 1.1-2.1 2.1-7.6-7.6 2.1-2.1 1.1 1.1 2.8-2.8-1.1-1.1zM8.6 13.9l1.4 1.4-6.4 6.4-1.4-1.4zM12 20h10v2H12z"/></svg>';
   const activeTeams = () => S.teams.filter((t) => t.ownerId || t.squad.length);
   const overseasCount = (team) => team.squad.filter((s) => P.get(s.playerId)?.overseas).length;
 
@@ -188,13 +197,20 @@
         }
       });
     } else if (e.type === 'sold') {
-      sfx.sold();
+      hammer();
+      const p = P.get(e.playerId);
+      const t = T.get(e.teamId);
+      if (p && t) setTimeout(() => say(`Sold! ${p.name}, to ${t.name}, for ${spokenMoney(e.amount)}.`, { interrupt: true }), 350);
       if (e.teamId === mine) {
         toast(`You signed ${P.get(e.playerId).name} for ${money(e.amount)} 🎉`, 'good');
         confetti(T.get(e.teamId));
       }
     } else if (e.type === 'unsold') {
       sfx.unsold();
+      const p = P.get(e.playerId);
+      if (p) say(`${p.name}, unsold.`, { interrupt: true });
+    } else if (e.type === 'break') {
+      say('Time for a strategic break! We will be back in two minutes.', { interrupt: true });
     } else if (e.type === 'round') {
       toast('⚡ Accelerated round — unsold players are back!', 'warn');
     } else if (e.type === 'finished') {
@@ -263,6 +279,68 @@
   };
   document.addEventListener('pointerdown', () => { if (!ac && !muted) tone(1, 0.001, 'sine', 0.0001); }, { once: true });
 
+  // Auctioneer's gavel: a sharp wooden crack (filtered noise) over a low thump on the block.
+  function hammer() {
+    if (muted) return;
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const t0 = ac.currentTime + 0.02;
+      const len = Math.floor(ac.sampleRate * 0.25);
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 6);
+      const noise = ac.createBufferSource();
+      noise.buffer = buf;
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 1800;
+      bp.Q.value = 0.9;
+      const ng = ac.createGain();
+      ng.gain.setValueAtTime(0.9, t0);
+      ng.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
+      noise.connect(bp).connect(ng).connect(ac.destination);
+      noise.start(t0);
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(190, t0);
+      o.frequency.exponentialRampToValueAtTime(70, t0 + 0.2);
+      g.gain.setValueAtTime(0.7, t0);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.32);
+      o.connect(g).connect(ac.destination);
+      o.start(t0);
+      o.stop(t0 + 0.35);
+    } catch (_) {}
+  }
+
+  // ---------- auctioneer voice (the browser's built-in speech, a female English voice if available) ----------
+  const synth = window.speechSynthesis;
+  let voice = null;
+  const FEMALE = /female|zira|aria|jenny|neerja|heera|swara|kalpana|hazel|susan|libby|sonia|natasha|samantha|karen|moira|tessa|veena|serena|victoria|fiona|google uk english female|google us english/i;
+  function pickVoice() {
+    if (!synth) return;
+    const all = synth.getVoices().filter((v) => /^en/i.test(v.lang));
+    const score = (v) => (FEMALE.test(v.name) ? 4 : 0) + (/en-IN/i.test(v.lang) ? 2 : /en-GB/i.test(v.lang) ? 1 : 0) + (/natural|online|neural/i.test(v.name) ? 1 : 0);
+    voice = all.sort((a, b) => score(b) - score(a))[0] || null;
+  }
+  if (synth) {
+    pickVoice();
+    synth.addEventListener?.('voiceschanged', pickVoice);
+  }
+  function say(text, { interrupt = false } = {}) {
+    if (muted || !synth) return;
+    if (interrupt) synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    if (voice) u.voice = voice;
+    u.lang = voice?.lang || 'en-IN';
+    u.rate = 1.02;
+    u.pitch = 1.1;
+    synth.speak(u);
+  }
+  // "₹2.5 Cr" reads badly; speak "2.5 crore" / "75 lakh".
+  const spokenMoney = (l) => (l >= 100 ? `${+(l / 100).toFixed(2)} crore` : `${l} lakh`);
+  let lastCallKey = null;
+
   // ---------- music: home page tune, lobby tune; both fade out when the auction starts ----------
   // Tracks come from the server (D.audio): public/audio/stadium.mp3 and public/audio/lobby.*
   const TUNE_VOL = 0.55;
@@ -280,6 +358,7 @@
     if (muted || !D || !D.audio) return null;
     if (view === 'home') return D.audio.home;
     if (view === 'lobby') return D.audio.lobby;
+    if (view === 'auction' && S && S.breakUntil) return D.audio.lobby; // strategic break: the song plays
     return null; // auction & results: no music
   }
   function fadeOut(a) {
@@ -351,18 +430,20 @@
     if (S.phase === 'lobby') renderLobby();
     else if (S.phase === 'auction') renderAuction(prev);
     else renderResults();
+    document.body.classList.toggle('stadium', view === 'auction');
     syncTune();
   }
 
   function topbar(extra = '') {
     return `
       <header class="topbar">
-        <a class="logo" href="/" data-home>GAVEL<span>.</span></a>
+        <a class="logo brand" href="/" data-home><span class="brand-ico">${GAVEL_SVG}</span><span class="brand-txt"><b>GAVEL<span>.</span></b><small>IPL Auction</small></span></a>
         ${credits('in-bar')}
         ${extra || '<div class="spacer"></div>'}
-        <button class="code-pill" id="codePill" title="Copy invite link">${esc(S.code)} <span>⧉</span></button>
+        <button class="code-pill" id="codePill" title="Copy invite link"><i class="live-dot"></i>${esc(S.code)} <span>⧉</span></button>
         <button class="icon-btn" id="muteBtn" title="Sound on/off">${muted ? '🔇' : '🔊'}</button>
         <button class="icon-btn" id="leaveBtn" title="Leave room">⎋</button>
+        ${me() ? `<span class="me-avatar" title="${esc(me().name)}">${esc(initials(me().name).slice(0, 1))}</span>` : ''}
       </header>`;
   }
 
@@ -372,6 +453,7 @@
       muted = !muted;
       localStorage.gavelMuted = muted ? '1' : '0';
       $('#muteBtn').textContent = muted ? '🔇' : '🔊';
+      if (muted && synth) synth.cancel();
       syncTune();
     };
     $('#leaveBtn').onclick = async () => {
@@ -396,9 +478,15 @@
   // ----- HOME -----
   function renderHome(prefillCode) {
     view = 'home';
+    document.body.classList.remove('stadium');
     const path = location.pathname.match(/^\/room\/([A-Za-z]{6})/);
     const code = prefillCode || (path ? path[1].toUpperCase() : '');
     const last = localStorage.gavelRoom;
+    const botOpt = `
+      <label class="bot-opt" title="If fewer than 10 friends turn up, smart computer players take the empty franchises when you start. You can change this in the lobby.">
+        <input type="checkbox" id="botsIn" ${localStorage.gavelBots === '1' ? 'checked' : ''} />
+        <span>🤖 Not 10 of you? <b>Fill empty teams with smart bots</b></span>
+      </label>`;
     $('#app').innerHTML = `
       <div class="home">
         <div>
@@ -416,8 +504,8 @@
           ${code
             ? `<button type="button" class="btn primary big" id="joinBig">Join room ${esc(code)}</button>
                <div class="or"><span>or</span></div>
-               <button type="button" class="btn big" id="createBtn">Create a new room</button>`
-            : `<button type="button" class="btn primary big" id="createBtn">Create a room</button>
+               <button type="button" class="btn big" id="createBtn">Create a new room</button>${botOpt}`
+            : `<button type="button" class="btn primary big" id="createBtn">Create a room</button>${botOpt}
                <div class="or"><span>or join with a code</span></div>
                <div class="row"><input class="field code-input" id="codeIn" maxlength="6" placeholder="ABCDEF" /><button type="button" class="btn" id="joinBtn">Join</button></div>`}
           <p class="err" id="homeErr"></p>
@@ -453,7 +541,9 @@
     $('#createBtn').onclick = () => {
       const n = getName();
       if (!n) return;
-      socket.emit('room:create', { name: n, token }, (res) => {
+      const withBots = $('#botsIn').checked;
+      localStorage.gavelBots = withBots ? '1' : '0';
+      socket.emit('room:create', { name: n, token, bots: withBots }, (res) => {
         if (!res?.ok) return showHomeError(res?.error || 'Could not create room');
         roomCode = res.code;
         you = res.you;
@@ -485,8 +575,8 @@
     <div class="chat">
       <div class="chat-list" id="chatList"></div>
       <form class="chat-form" id="chatForm" autocomplete="off">
-        <input id="chatIn" maxlength="240" placeholder="Trash talk here…" />
-        <button class="btn sm">Send</button>
+        <input id="chatIn" maxlength="240" placeholder="Type a message…" />
+        <button class="send-btn" title="Send" aria-label="Send">➤</button>
       </form>
     </div>`;
 
@@ -507,10 +597,14 @@
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
     list.innerHTML = chat.length
       ? chat.map((m) => {
-          if (m.system) return `<div class="msg sys">${esc(m.text)}</div>`;
+          if (m.system) {
+            const ico = /joined|left|removed/i.test(m.text) ? '👥' : /started|hammer|ended|round/i.test(m.text) ? '🔨' : /host/i.test(m.text) ? '👑' : '📣';
+            return `<div class="msg sys"><span class="sys-ico">${ico}</span><span class="sys-t">${esc(m.text)}</span><time>${clock(m.at)}</time></div>`;
+          }
           const t = T.get(m.teamId);
           const color = t ? (t.color === '#1B2133' ? t.text : t.color) : 'var(--gold)';
-          return `<div class="msg"><span class="who" style="color:${color}">${esc(m.name)}</span>${esc(m.text)}</div>`;
+          const av = t ? `style="--c:${t.color};--t:${t.text}"` : '';
+          return `<div class="msg user"><span class="msg-av" ${av}>${esc(initials(m.name))}</span><div class="bubble"><span class="who" style="color:${color}">${esc(m.name)}${m.teamId ? ` · ${m.teamId}` : ''}</span><span class="txt">${esc(m.text)}</span></div><time>${clock(m.at)}</time></div>`;
         }).join('')
       : '<div class="empty">No messages yet. Say hi 👋</div>';
     if (atBottom) list.scrollTop = list.scrollHeight;
@@ -523,7 +617,9 @@
       cardKey = null;
       const o = D.options;
       const opt = (key, fmt) => o[key].map((v) => `<option value="${v}">${fmt(v)}</option>`).join('');
-      const quickN = D.players.filter((p) => D.sets.find((s) => s.id === p.set)?.quick).length;
+      const poolOf = (p) => D.sets.find((s) => s.id === p.set)?.pool;
+      const quickN = D.players.filter((p) => poolOf(p) === 'quick').length;
+      const fullN = D.players.filter((p) => poolOf(p) !== 'mega').length;
       $('#app').innerHTML = `
         ${topbar()}
         <main class="lobby">
@@ -553,7 +649,8 @@
                 <label>Max squad size<select class="field" data-set="squadMax">${opt('squadMax', (v) => v + ' players')}</select></label>
                 <label>Overseas limit<select class="field" data-set="overseasMax">${opt('overseasMax', (v) => v + ' overseas')}</select></label>
                 <label>Bid timer<select class="field" data-set="bidTimer">${opt('bidTimer', (v) => v + ' seconds')}</select></label>
-                <label>Player pool<select class="field" data-set="pool"><option value="quick">Quick · ${quickN} stars</option><option value="full">Full · ${D.players.length} players</option></select></label>
+                <label>Player pool<select class="field" data-set="pool"><option value="quick">Quick · ${quickN} stars</option><option value="full">Full · ${fullN} players</option><option value="mega">Mega · all ${D.players.length} players</option></select></label>
+                <label class="wide">Empty teams<select class="field" data-set="bots"><option value="false">Wait for all 10 friends</option><option value="true">🤖 Fill with smart bots at start</option></select></label>
                 <label>Accelerated round<select class="field" data-set="accelerated"><option value="true">On — unsold return</option><option value="false">Off</option></select></label>
               </div>
               <div class="start-box" id="startBox"></div>
@@ -572,7 +669,7 @@
         sel.onchange = () => {
           const k = sel.dataset.set;
           let v = sel.value;
-          if (k === 'accelerated') v = v === 'true';
+          if (k === 'accelerated' || k === 'bots') v = v === 'true';
           else if (k !== 'pool') v = Number(v);
           emit('settings', { [k]: v });
         };
@@ -592,7 +689,7 @@
           ${isMine ? '<span class="you-badge">YOU</span>' : ''}
           <span class="chip lg" style="--c:${t.color};--t:${t.text}">${t.id}</span>
           <span class="tname">${esc(t.name)}</span>
-          <span class="owner">${owner ? `<i class="dot ${owner.online ? 'on' : ''}"></i>${esc(owner.name)}` : 'Available — tap to pick'}</span>
+          <span class="owner">${owner ? `<i class="dot ${owner.online ? 'on' : ''}"></i>${esc(ownerName(owner))}` : S.settings.bots ? 'Available · 🤖 bot if no one picks' : 'Available — tap to pick'}</span>
         </button>`;
     }).join('');
     $$('#teamGrid [data-team]').forEach((b) => {
@@ -603,7 +700,7 @@
     $('#memberList').innerHTML = S.members.map((m) => `
       <li>
         <i class="dot ${m.online ? 'on' : ''}"></i>
-        <span class="nm">${esc(m.name)}${m.id === you ? ' <span class="muted">(you)</span>' : ''}${m.id === S.hostId ? ' 👑' : ''}</span>
+        <span class="nm">${esc(ownerName(m))}${m.bot ? ` <span class="muted">${esc(m.style || '')}</span>` : ''}${m.id === you ? ' <span class="muted">(you)</span>' : ''}${m.id === S.hostId ? ' 👑' : ''}</span>
         ${m.teamId ? chip(m.teamId) : '<span class="muted" style="font-size:12px">no team</span>'}
         ${isHost() && m.id !== you ? `<button class="kick" data-kick="${m.id}" title="Remove">✕</button>` : ''}
       </li>`).join('');
@@ -623,15 +720,27 @@
 
     const owners = S.members.filter((m) => m.teamId).length;
     const total = D.teams.length;
-    const need = S.minTeams || total;
+    const botsOn = !!S.settings.bots;
+    const need = botsOn ? 1 : S.minTeams || total;
     const ready = owners >= need;
+    const botCount = total - owners;
     const auto = S.autoStartAt
       ? `<div class="autostart">🔥 All ${total} teams are in! Auction starts in <b id="autoSec">${Math.max(0, Math.ceil((S.autoStartAt - (Date.now() + offset)) / 1000))}</b>s</div>`
-      : `<div class="team-count"><b>${owners}/${total}</b> teams joined${ready ? '' : ` · waiting for ${need - owners} more`}<div class="bar"><i style="width:${(owners / total) * 100}%"></i></div></div>`;
+      : `<div class="team-count"><b>${owners}/${total}</b> teams joined${botsOn ? (botCount ? ` · 🤖 ${botCount} bot${botCount > 1 ? 's' : ''} will join` : '') : ready ? '' : ` · waiting for ${need - owners} more`}<div class="bar"><i style="width:${(owners / total) * 100}%"></i>${botsOn ? `<i class="bots" style="width:${(botCount / total) * 100}%"></i>` : ''}</div></div>`;
+    const startLabel = S.autoStartAt ? 'Start now' : botsOn && botCount && owners ? `Start with ${botCount} bot${botCount > 1 ? 's' : ''}` : 'Start auction';
+    const hostHint = botsOn
+      ? ready
+        ? botCount
+          ? `Smart bots take the ${botCount} empty team${botCount > 1 ? 's' : ''}. Friends who come late can take over a bot's team.`
+          : 'Everyone is in — start whenever you are ready.'
+        : 'Pick a team first — bots take the empty ones.'
+      : ready
+        ? 'Everyone is in — start whenever you are ready.'
+        : `The auction can start once all ${need} teams have joined. Share the invite link, or set “Empty teams” to bots.`;
     $('#startBox').innerHTML = host
-      ? `${auto}<button class="btn primary big" id="startBtn" ${ready ? '' : 'disabled'}>🔨 ${S.autoStartAt ? 'Start now' : 'Start auction'}</button>
-         <div class="hint">${ready ? 'Everyone is in — start whenever you are ready.' : `The auction can start once all ${need} teams have joined. Share the invite link!`}</div>`
-      : `${auto}${S.autoStartAt ? '' : `<div class="hint">⏳ The auction starts when all ${need} teams have joined.</div>`}`;
+      ? `${auto}<button class="btn primary big" id="startBtn" ${ready ? '' : 'disabled'}>🔨 ${startLabel}</button>
+         <div class="hint">${hostHint}</div>`
+      : `${auto}${S.autoStartAt ? '' : `<div class="hint">${botsOn ? '⏳ The host can start any time — 🤖 bots take the empty teams.' : `⏳ The auction starts when all ${need} teams have joined.`}</div>`}`;
     if ($('#startBtn')) $('#startBtn').onclick = () => emit('start');
   }
 
@@ -641,22 +750,49 @@
       view = 'auction';
       cardKey = null;
       $('#app').innerHTML = `
-        ${topbar(`<div class="progress"><span class="round-pill hidden" id="roundPill">Accelerated</span><div class="bar"><i id="progBar"></i></div><span id="progTxt"></span></div><div class="spacer"></div>`)}
+        ${topbar()}
+        <div class="auction-strip">
+          <div class="season-tag">IPL ${new Date().getFullYear() + 1} <i>•</i> Mega Auction</div>
+          <div class="live-pill" id="livePill"><i></i><span>Live auction</span></div>
+          <div class="strip-info"><span class="round-pill hidden" id="roundPill">⚡ Accelerated</span><span id="progTxt"></span><span class="sep">|</span><span id="setTxt"></span></div>
+          <div class="strip-bar"><i id="progBar"></i></div>
+        </div>
         <div class="pause-banner hidden" id="pauseBanner"></div>
+        <div class="break-screen hidden" id="breakScreen">
+          <div class="brk-card">
+            <div class="brk-head">
+              <div>
+                <div class="eyebrow">Strategic timeout</div>
+                <h2>Break time ☕</h2>
+                <div class="brk-sub" id="brkSub"></div>
+              </div>
+              <div class="brk-right">
+                <div class="brk-timer" id="brkTimer">2:00</div>
+                <button class="btn primary sm hidden" id="brkEnd">▶ Resume now</button>
+              </div>
+            </div>
+            <div class="brk-stats" id="brkStats"></div>
+            <h3 class="brk-h">Sold so far</h3>
+            <div class="brk-list" id="brkList"></div>
+          </div>
+        </div>
         <main class="auction">
-          <aside class="panel teams-col"><h3>Teams</h3><div id="teamList"></div></aside>
+          <aside class="panel gold-panel teams-col"><h3 id="teamsHead">Teams</h3><div id="teamList"></div></aside>
           <section class="stage">
-            <div class="player-card" id="playerCard"></div>
-            <div class="panel bid-zone">
+            <div class="player-card gold-panel" id="playerCard"></div>
+            <div class="panel gold-panel bid-zone">
               <div class="bid-top">
                 <div class="cur">
-                  <div class="eyebrow" id="bidLabel">Current bid</div>
+                  <div class="eyebrow" id="bidLabel">Current highest bid</div>
                   <div class="amount" id="bidAmount">—</div>
+                </div>
+                <div class="leader-box">
+                  <div class="eyebrow">Highest bidder</div>
                   <div class="leader" id="bidLeader"></div>
                 </div>
                 <div class="timer" id="timer">
                   <svg viewBox="0 0 120 120"><circle class="track" cx="60" cy="60" r="52"/><circle class="prog" id="ring" cx="60" cy="60" r="52"/></svg>
-                  <div class="tnum" id="tnum"></div>
+                  <div class="tnum"><b id="tnum"></b><small>Seconds</small></div>
                   <div class="tcall" id="tcall"></div>
                 </div>
               </div>
@@ -665,6 +801,9 @@
                 <div class="jumps" id="jumps"></div>
                 <div class="kbd-hint">Press <kbd>Space</kbd> to bid</div>
               </div>
+            </div>
+            <div class="panel gold-panel recent">
+              <h3><span class="bars">▮▮▮</span> Recent bids</h3>
               <div class="history" id="history"></div>
             </div>
             <div class="panel host-bar hidden" id="hostBar">
@@ -695,6 +834,7 @@
       $('#pauseBtn').onclick = () => emit(S.paused ? 'resume' : 'pause');
       $('#hammerBtn').onclick = () => emit('hammer');
       $('#endBtn').onclick = () => confirm('End the auction now and show results?') && emit('end');
+      $('#brkEnd').onclick = () => emit('break:end');
       renderTabs();
     }
 
@@ -706,7 +846,12 @@
     const done = Math.max(0, S.qIndex + (c && c.status !== 'bidding' ? 1 : 0));
     $('#progBar').style.width = S.qLength ? (done / S.qLength) * 100 + '%' : '0';
     $('#progTxt').textContent = `Player ${Math.min(S.qIndex + 1, S.qLength)} of ${S.qLength} · ${S.sold.length} sold`;
+    $('#setTxt').textContent = player ? SETNAME.get(player.set) || '' : '';
     $('#roundPill').classList.toggle('hidden', S.round !== 'accelerated');
+    $('#livePill').classList.toggle('paused', !!S.paused);
+    $('#livePill span').textContent = S.paused ? 'Paused' : 'Live auction';
+
+    renderBreak();
 
     // pause banner
     $('#pauseBanner').classList.toggle('hidden', !S.paused);
@@ -724,21 +869,28 @@
         const r = ROLE[player.role];
         const soldTeam = c.status === 'sold' && T.get(c.bidder);
         card.style.setProperty('--rc', r.color);
+        const parts = player.name.trim().split(/\s+/);
+        const last = parts.length > 1 ? parts.pop() : parts[0];
+        const first = parts.length && parts[0] !== last ? parts.join(' ') : '';
         card.innerHTML = `
-          <div class="pc-top">
-            <span class="eyebrow">${esc(SETNAME.get(player.set) || '')}${S.round === 'accelerated' ? ' · Accelerated round' : ''}</span>
-            <span class="eyebrow">#${player.id}</span>
-          </div>
-          <div class="pc-body">
-            <div class="avatar ${player.photo ? 'has-photo' : ''}">${esc(initials(player.name))}${photoImg(player)}<span class="ri">${r.icon}</span></div>
-            <div>
-              <div class="pname">${esc(player.name)}</div>
-              <div class="meta">
-                <span class="tag">${r.icon} ${r.label}</span>
-                <span class="tag ${player.overseas ? 'os' : ''}">${esc(player.country)}${player.overseas ? ' · ✈ Overseas' : ' · Indian'}</span>
-              </div>
-              <div class="base">Base price <b>${money(player.base)}</b></div>
+          <div class="pc-photo avatar ${player.photo ? 'has-photo' : ''}"><span class="pc-initials">${esc(initials(player.name))}</span>${photoImg(player)}</div>
+          <div class="pc-info">
+            <span class="pc-num">#${String(player.id).padStart(3, '0')}</span>
+            <div class="pname">${first ? `<span class="first">${esc(first)}</span>` : ''}<span class="last">${esc(last)}</span></div>
+            <div class="meta">
+              <span class="tag">${r.icon} ${r.label}</span>
+              <span class="tag">${esc(player.country)}${player.overseas ? '' : ' · Indian'}</span>
+              ${player.overseas ? '<span class="tag os">✈ Overseas</span>' : ''}
             </div>
+            ${player.iplMatches != null ? `<div class="pc-stats">
+              <div class="st-h">IPL record</div>
+              <div class="st"><span>Matches</span><b>${player.iplMatches}</b></div>
+              <div class="st"><span>Teams</span><b>${(player.iplTeams || []).length}</b></div>
+              <div class="st"><span>Seasons</span><b>${(player.iplSeasons || []).join('–')}</b></div>
+              <div class="st"><span>Status</span><b>${player.capped ? 'Capped' : 'Uncapped'}</b></div>
+            </div>` : ''}
+            <div class="pc-set">${esc(SETNAME.get(player.set) || '')}${S.round === 'accelerated' ? ' · Accelerated round' : ''}</div>
+            <div class="base"><span>Base price</span><b>${money(player.base)}</b></div>
           </div>
           ${c.status === 'sold' ? `<div class="stamp sold" style="color:${soldTeam.color === '#1B2133' ? soldTeam.text : 'var(--green)'}">SOLD<small>${soldTeam.id} · ${money(c.bid)}</small></div>` : ''}
           ${c.status === 'unsold' ? '<div class="stamp unsold">UNSOLD</div>' : ''}`;
@@ -754,12 +906,14 @@
     if (c) {
       const leader = c.bidder && T.get(c.bidder);
       const leaderOwner = leader && memberById(teamState(leader.id).ownerId);
-      $('#bidLabel').textContent = c.status === 'sold' ? 'Sold for' : c.bid == null ? 'Opening bid' : 'Current bid';
+      $('#bidLabel').textContent = c.status === 'sold' ? 'Sold for' : c.bid == null ? 'Opening bid' : 'Current highest bid';
       $('#bidAmount').textContent = money(c.bid ?? player.base);
       $('#bidLeader').innerHTML = leader
-        ? `${chip(leader.id, 'lg')} <span><b>${esc(leaderOwner?.name || leader.name)}</b>${leader.id === mine ? ' (you)' : ''} ${c.status === 'sold' ? 'won it' : 'leads'}</span>`
-        : c.status === 'unsold' ? '<span>No bids</span>' : '<span>No bids yet — be the first!</span>';
-      $('#history').innerHTML = c.history.slice().reverse().map((h) => `<span class="h">${chip(h.teamId)}${money(h.amount)}</span>`).join('');
+        ? `${crest(leader.id, 'lg')}<span class="ld-t"><b>${leader.id}${leader.id === mine ? ' <i>(you)</i>' : ''}</b><small>${esc(ownerName(leaderOwner) || leader.name)}${c.status === 'sold' ? ' · won it' : ''}</small></span>`
+        : `<span class="ld-none">${c.status === 'unsold' ? 'No bids' : 'No bids yet — be the first!'}</span>`;
+      $('#history').innerHTML = c.history.length
+        ? c.history.slice().reverse().map((h, i) => `<div class="h ${i === 0 ? 'top' : ''}">${crest(h.teamId, 'sm')}<span class="h-t"><b>${h.teamId}</b> placed a bid of <b>${money(h.amount)}</b></span><time>${clock(h.at)}</time></div>`).join('')
+        : '<div class="empty">No bids on this player yet</div>';
     }
 
     renderBidButton();
@@ -777,13 +931,16 @@
       const spentPct = Math.min(100, ((S.settings.purse - t.purse) / S.settings.purse) * 100);
       return `
         <button class="team-row ${c && c.bidder === t.id ? 'lead' : ''} ${t.id === mine ? 'me' : ''}" data-team="${t.id}" style="--c:${info.color}">
-          ${chip(t.id)}
-          <span class="who"><i class="dot ${owner?.online ? 'on' : ''}"></i><span>${owner ? esc(owner.name) : '<i class="muted">vacant</i>'}</span></span>
+          ${crest(t.id)}
+          <span class="tr-mid">
+            <span class="tr-name"><b>${t.id}</b>${t.id === mine ? '<i class="you">(You)</i>' : ''}<i class="dot ${owner?.online ? 'on' : ''}"></i><span class="own">${owner ? esc(ownerName(owner)) : 'vacant'}</span></span>
+            <span class="sub"><span>👥 ${t.squad.length}/${S.settings.squadMax}</span><span>✈ ${overseasCount(t)}/${S.settings.overseasMax}</span></span>
+          </span>
           <span class="purse">${money(t.purse)}</span>
-          <span class="sub"><span>👥 ${t.squad.length}/${S.settings.squadMax}</span><span>✈ ${overseasCount(t)}/${S.settings.overseasMax}</span></span>
           <span class="meter"><i style="width:${spentPct}%"></i></span>
         </button>`;
     }).join('') || '<div class="empty">No teams yet</div>';
+    $('#teamsHead').textContent = `Teams (${teams.length})`;
     $$('#teamList [data-team]').forEach((b) => (b.onclick = () => openTeam(b.dataset.team)));
 
     // upcoming
@@ -806,6 +963,40 @@
     // my squad
     $('#mySquad').innerHTML = mine ? squadHTML(teamState(mine)) : `<div class="empty">You're spectating.<br/><br/><button class="btn sm" id="claimBtn2">Grab a free team</button></div>`;
     if ($('#claimBtn2')) $('#claimBtn2').onclick = openClaim;
+  }
+
+  // Strategic break: a full-screen list of everyone sold so far, while the song plays.
+  let breakKey = null;
+  function renderBreak() {
+    const on = !!S.breakUntil;
+    $('#breakScreen').classList.toggle('hidden', !on);
+    $('#brkEnd').classList.toggle('hidden', !isHost());
+    if (!on) {
+      breakKey = null;
+      return;
+    }
+    if (breakKey === S.breakUntil) return; // build the list once per break so it can scroll smoothly
+    breakKey = S.breakUntil;
+    const sold = S.sold.slice().sort((a, b) => b.price - a.price);
+    const spent = sold.reduce((a, s) => a + s.price, 0);
+    const top = sold[0];
+    $('#brkSub').textContent = `${S.done} players done · ${sold.length} sold · ${S.unsold.length} unsold · next player comes up after the break`;
+    $('#brkStats').innerHTML = `
+      <div class="stat"><b>${sold.length}</b><span>Sold</span></div>
+      <div class="stat"><b>${money(spent)}</b><span>Spent</span></div>
+      <div class="stat"><b>${top ? esc(P.get(top.playerId).name) : '—'}</b><span>Most expensive${top ? ' · ' + money(top.price) : ''}</span></div>`;
+    $('#brkList').innerHTML = sold.length
+      ? sold.map((s, i) => {
+          const p = P.get(s.playerId);
+          return `<div class="brk-item" style="--d:${Math.min(i, 30) * 40}ms">
+            <span class="brk-ph ${p.photo ? 'has-photo' : ''}">${esc(initials(p.name))}${photoImg(p)}</span>
+            <span class="brk-nm"><b>${esc(p.name)}</b><small>${ROLE[p.role].icon} ${ROLE[p.role].label} · ${esc(p.country)}</small></span>
+            ${crest(s.teamId, 'sm')}
+            <span class="brk-pr">${money(s.price)}</span>
+          </div>`;
+        }).join('')
+      : '<div class="empty">Nobody has been sold yet</div>';
+    $('#brkList').scrollTop = 0;
   }
 
   function renderTabs() {
@@ -853,7 +1044,7 @@
       return;
     }
     btn.disabled = Date.now() < bidLock;
-    btn.innerHTML = `BID ${money(st.amount)}<small>${S.current.bid == null ? 'Open at base price' : 'Raise by ' + money(st.amount - S.current.bid)}</small>`;
+    btn.innerHTML = `<span class="bid-main">${GAVEL_SVG} BID ${money(st.amount)}</span><small>${S.current.bid == null ? 'Open at base price' : 'Raise by ' + money(st.amount - S.current.bid)}</small>`;
     const opts = [];
     let a = st.amount;
     a += increment(a);
@@ -894,6 +1085,20 @@
       const s = String(Math.max(0, Math.ceil((S.autoStartAt - (Date.now() + offset)) / 1000)));
       if (el && el.textContent !== s) el.textContent = s;
     }
+    if (view === 'auction' && S && S.breakUntil) {
+      const left = Math.max(0, S.breakUntil - (Date.now() + offset));
+      const s = Math.ceil(left / 1000);
+      const txt = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      const el = $('#brkTimer');
+      if (el && el.textContent !== txt) el.textContent = txt;
+      // scroll through the whole list during the break: hold 5 s at the top, reach the end 10 s before the bell
+      const list = $('#brkList');
+      const total = Math.max(1, S.breakUntil - (S.breakStartedAt || S.breakUntil - 120000));
+      if (list && !list.matches(':hover')) {
+        const frac = Math.min(1, Math.max(0, (total - left - 5000) / Math.max(1, total - 15000)));
+        list.scrollTop = (list.scrollHeight - list.clientHeight) * frac;
+      }
+    }
     if (view !== 'auction' || !S || !S.current) return;
     const c = S.current;
     const ring = $('#ring');
@@ -906,7 +1111,7 @@
     const total = c.bid == null ? base + 5000 : base;
     const frac = Math.max(0, Math.min(1, left / total));
     ring.style.strokeDashoffset = String(CIRC * (1 - frac));
-    ring.style.stroke = frac > 0.5 ? 'var(--green)' : frac > 0.25 ? 'var(--gold)' : 'var(--red)';
+    ring.style.stroke = frac > 0.25 ? 'var(--gold)' : 'var(--red)';
     const sec = Math.ceil(left / 1000);
     const tnum = $('#tnum');
     const txt = c.status === 'bidding' ? String(sec) : c.status === 'sold' ? '✓' : '✕';
@@ -917,6 +1122,15 @@
     const tc = $('#tcall');
     if (tc.textContent !== call) tc.textContent = call;
     if (urgent && sec !== lastSec && sec > 0) sfx.tick();
+    // Last 5 seconds (3 with the 5-second timer, or it would fire on every bid): the auctioneer's
+    // last call, once per bid (a new bid resets the clock and the call).
+    const callAt = S.settings.bidTimer <= 5 ? 3 : 5;
+    const callKey = `${c.playerId}:${c.bid ?? 'base'}`;
+    if (c.status === 'bidding' && !S.paused && sec <= callAt && sec > 0 && left > 0 && lastCallKey !== callKey) {
+      lastCallKey = callKey;
+      const lead = c.bidder && T.get(c.bidder);
+      say(lead ? `Last chance, everyone! ${spokenMoney(c.bid)} with ${lead.name}.` : 'Last chance, everyone!', { interrupt: true });
+    }
     lastSec = sec;
     // re-enable the bid button after the local anti-double-click lock expires
     if (bidLock && Date.now() > bidLock) {
@@ -964,22 +1178,23 @@
     const st = teamState(id);
     const owner = st.ownerId && memberById(st.ownerId);
     openModal(`
-      <div class="tr-head">${chip(id, 'lg')}<div class="nm"><b>${esc(t.name)}</b><span>${owner ? esc(owner.name) : 'Vacant'}</span></div></div>
+      <div class="tr-head">${chip(id, 'lg')}<div class="nm"><b>${esc(t.name)}</b><span>${owner ? esc(ownerName(owner)) : 'Vacant'}</span></div></div>
       ${squadHTML(st)}`);
   }
 
   function openClaim() {
-    const free = S.teams.filter((t) => !t.ownerId);
+    const isBotTeam = (t) => t.ownerId && memberById(t.ownerId)?.bot;
+    const free = S.teams.filter((t) => !t.ownerId || isBotTeam(t));
     if (!free.length) return toast('All 10 teams are taken — enjoy the show!', 'warn');
     openModal(`
       <h2>Grab a free team</h2>
-      <p class="muted" style="font-size:14px;margin:0">Vacant teams keep any players already bought. New teams start with the full purse.</p>
+      <p class="muted" style="font-size:14px;margin:0">Vacant teams keep any players already bought. New teams start with the full purse. 🤖 Bot teams: you take over the bot's squad and purse.</p>
       <div class="claim-grid">
         ${free.map((t) => {
           const info = T.get(t.id);
           return `<button class="team-card" data-claim="${t.id}" style="--c:${info.color}">
             ${chip(t.id, 'lg')}<span class="tname">${esc(info.name)}</span>
-            <span class="owner">${money(t.purse)} · ${t.squad.length} players</span></button>`;
+            <span class="owner">${isBotTeam(t) ? '🤖 Take over · ' : ''}${money(t.purse)} · ${t.squad.length} players</span></button>`;
         }).join('')}
       </div>`);
     $$('[data-claim]').forEach((b) => (b.onclick = async () => {
@@ -1000,7 +1215,7 @@
     const steal = S.sold.filter((s) => s.price === P.get(s.playerId).base).sort((a, b) => P.get(b.playerId).base - P.get(a.playerId).base)[0];
     const biggestSpender = teams.slice().sort((a, b) => a.purse - b.purse)[0];
     const premium = S.sold.map((s) => ({ ...s, x: s.price / P.get(s.playerId).base })).sort((a, b) => b.x - a.x)[0];
-    const ownerName = (id) => memberById(teamState(id).ownerId)?.name || T.get(id).name;
+    const teamOwnerName = (id) => ownerName(memberById(teamState(id).ownerId)) || T.get(id).name;
 
     $('#app').innerHTML = `
       ${topbar()}
@@ -1020,13 +1235,13 @@
           ${best ? `<div class="hl"><div class="eyebrow">💰 Most expensive</div><div class="v">${esc(P.get(best.playerId).name)}</div><div class="s">${chip(best.teamId)} ${money(best.price)}</div></div>` : ''}
           ${premium && premium.x > 1 ? `<div class="hl"><div class="eyebrow">🔥 Biggest bidding war</div><div class="v">${esc(P.get(premium.playerId).name)}</div><div class="s">${chip(premium.teamId)} ${premium.x.toFixed(1)}× base price</div></div>` : ''}
           ${steal ? `<div class="hl"><div class="eyebrow">🕵️ Steal of the night</div><div class="v">${esc(P.get(steal.playerId).name)}</div><div class="s">${chip(steal.teamId)} at base ${money(steal.price)}</div></div>` : ''}
-          ${biggestSpender ? `<div class="hl"><div class="eyebrow">💸 Big spender</div><div class="v">${esc(ownerName(biggestSpender.id))}</div><div class="s">${chip(biggestSpender.id)} spent ${money(S.settings.purse - biggestSpender.purse)}</div></div>` : ''}
+          ${biggestSpender ? `<div class="hl"><div class="eyebrow">💸 Big spender</div><div class="v">${esc(teamOwnerName(biggestSpender.id))}</div><div class="s">${chip(biggestSpender.id)} spent ${money(S.settings.purse - biggestSpender.purse)}</div></div>` : ''}
         </section>
         <section class="team-results">
           ${teams.map((t) => {
             const info = T.get(t.id);
             return `<div class="panel tr-card" style="--c:${info.color}">
-              <div class="tr-head">${chip(t.id, 'lg')}<div class="nm"><b>${esc(info.name)}</b><span>${esc(ownerName(t.id))}</span></div></div>
+              <div class="tr-head">${chip(t.id, 'lg')}<div class="nm"><b>${esc(info.name)}</b><span>${esc(teamOwnerName(t.id))}</span></div></div>
               ${squadHTML(t)}
             </div>`;
           }).join('') || '<div class="empty">No teams took part</div>'}
@@ -1036,7 +1251,7 @@
     $('#copySummary').onclick = () => {
       const lines = [`🏏 IPL Mock Auction — Room ${S.code}`, ''];
       for (const t of teams) {
-        lines.push(`${t.id} (${ownerName(t.id)}) — ${t.squad.length} players, ${money(S.settings.purse - t.purse)} spent`);
+        lines.push(`${t.id} (${teamOwnerName(t.id)}) — ${t.squad.length} players, ${money(S.settings.purse - t.purse)} spent`);
         for (const s of t.squad.slice().sort((a, b) => b.price - a.price)) lines.push(`  • ${P.get(s.playerId).name} ${money(s.price)}`);
         lines.push('');
       }

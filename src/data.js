@@ -1,5 +1,10 @@
 // Game data: franchises, auction sets and the player pool.
-// Prices are in lakhs (100 L = 1 Cr). Edit freely: add players, change base prices.
+// Prices are in lakhs (100 L = 1 Cr).
+//
+// The player pool lives in src/players.json: every man who has played at least one official IPL
+// match and has played professional cricket on or after 1 Jan 2025. It is built from Cricsheet
+// scorecards, Wikidata and Wikipedia by the scripts in scripts/players/ (see the README).
+// Players who did not pass the eligibility check are listed in src/players-review.json.
 
 const TEAMS = [
   { id: 'CSK', name: 'Chennai Super Kings', color: '#F9CD05', text: '#1a1a1a' },
@@ -14,255 +19,61 @@ const TEAMS = [
   { id: 'LSG', name: 'Lucknow Super Giants', color: '#0A7CC4', text: '#ffffff' },
 ];
 
-// Order in which sets go under the hammer. `quick: true` sets make up the Quick pool.
+// Order in which sets go under the hammer. `pool` is the smallest player pool a set belongs to:
+// quick ⊂ full ⊂ mega. (`quick` is kept for older clients.)
 const SETS = [
-  { id: 'M1', name: 'Marquee Set 1', quick: true },
-  { id: 'M2', name: 'Marquee Set 2', quick: true },
-  { id: 'BA1', name: 'Capped Batters', quick: true },
-  { id: 'AL1', name: 'Capped All-rounders', quick: true },
-  { id: 'WK1', name: 'Capped Wicket-keepers', quick: true },
-  { id: 'FA1', name: 'Capped Fast Bowlers', quick: true },
-  { id: 'SP1', name: 'Capped Spinners', quick: true },
-  { id: 'BA2', name: 'Batters II', quick: false },
-  { id: 'AL2', name: 'All-rounders II', quick: false },
-  { id: 'WK2', name: 'Wicket-keepers II', quick: false },
-  { id: 'FA2', name: 'Fast Bowlers II', quick: false },
-  { id: 'SP2', name: 'Spinners II', quick: false },
-  { id: 'UC', name: 'Uncapped Indians', quick: false },
-];
+  { id: 'M1', name: 'Marquee Set 1', pool: 'quick' },
+  { id: 'M2', name: 'Marquee Set 2', pool: 'quick' },
+  { id: 'BA1', name: 'Capped Batters', pool: 'quick' },
+  { id: 'AL1', name: 'Capped All-rounders', pool: 'quick' },
+  { id: 'WK1', name: 'Capped Wicket-keepers', pool: 'quick' },
+  { id: 'FA1', name: 'Capped Fast Bowlers', pool: 'quick' },
+  { id: 'SP1', name: 'Capped Spinners', pool: 'quick' },
+  { id: 'BA2', name: 'Batters II', pool: 'full' },
+  { id: 'AL2', name: 'All-rounders II', pool: 'full' },
+  { id: 'WK2', name: 'Wicket-keepers II', pool: 'full' },
+  { id: 'FA2', name: 'Fast Bowlers II', pool: 'full' },
+  { id: 'SP2', name: 'Spinners II', pool: 'full' },
+  { id: 'UC', name: 'Uncapped Indians', pool: 'full' },
+  { id: 'BA3', name: 'Capped Batters III', pool: 'mega' },
+  { id: 'WK3', name: 'Capped Wicket-keepers III', pool: 'mega' },
+  { id: 'AL3', name: 'Capped All-rounders III', pool: 'mega' },
+  { id: 'FA3', name: 'Capped Fast Bowlers III', pool: 'mega' },
+  { id: 'SP3', name: 'Capped Spinners III', pool: 'mega' },
+  { id: 'UB', name: 'Uncapped Batters & Keepers', pool: 'mega' },
+  { id: 'UA', name: 'Uncapped All-rounders', pool: 'mega' },
+  { id: 'UP', name: 'Uncapped Fast Bowlers', pool: 'mega' },
+  { id: 'US', name: 'Uncapped Spinners', pool: 'mega' },
+].map((s) => ({ ...s, quick: s.pool === 'quick' }));
 
-// Roles: BAT batter, WK wicket-keeper, AR all-rounder, PACE fast bowler, SPIN spinner
-// [name, role, country, basePriceLakhs, set]
-const RAW = [
-  // Marquee 1
-  ['Virat Kohli', 'BAT', 'IND', 200, 'M1'],
-  ['Rohit Sharma', 'BAT', 'IND', 200, 'M1'],
-  ['Jasprit Bumrah', 'PACE', 'IND', 200, 'M1'],
-  ['Rishabh Pant', 'WK', 'IND', 200, 'M1'],
-  ['Shubman Gill', 'BAT', 'IND', 200, 'M1'],
-  ['Suryakumar Yadav', 'BAT', 'IND', 200, 'M1'],
-  ['Hardik Pandya', 'AR', 'IND', 200, 'M1'],
-  ['Pat Cummins', 'PACE', 'AUS', 200, 'M1'],
-  ['Jos Buttler', 'WK', 'ENG', 200, 'M1'],
-  ['Rashid Khan', 'SPIN', 'AFG', 200, 'M1'],
-  ['Travis Head', 'BAT', 'AUS', 200, 'M1'],
-  ['Shreyas Iyer', 'BAT', 'IND', 200, 'M1'],
-  // Marquee 2
-  ['Yashasvi Jaiswal', 'BAT', 'IND', 200, 'M2'],
-  ['KL Rahul', 'WK', 'IND', 200, 'M2'],
-  ['Ravindra Jadeja', 'AR', 'IND', 200, 'M2'],
-  ['Axar Patel', 'AR', 'IND', 200, 'M2'],
-  ['Arshdeep Singh', 'PACE', 'IND', 200, 'M2'],
-  ['Mohammed Siraj', 'PACE', 'IND', 200, 'M2'],
-  ['Mitchell Starc', 'PACE', 'AUS', 200, 'M2'],
-  ['Heinrich Klaasen', 'WK', 'SA', 200, 'M2'],
-  ['Nicholas Pooran', 'WK', 'WI', 200, 'M2'],
-  ['Sunil Narine', 'AR', 'WI', 200, 'M2'],
-  ['Kuldeep Yadav', 'SPIN', 'IND', 200, 'M2'],
-  ['Abhishek Sharma', 'BAT', 'IND', 200, 'M2'],
-  // Capped batters
-  ['Ruturaj Gaikwad', 'BAT', 'IND', 200, 'BA1'],
-  ['Sai Sudharsan', 'BAT', 'IND', 150, 'BA1'],
-  ['Tilak Varma', 'BAT', 'IND', 150, 'BA1'],
-  ['Rinku Singh', 'BAT', 'IND', 150, 'BA1'],
-  ['Harry Brook', 'BAT', 'ENG', 200, 'BA1'],
-  ['David Miller', 'BAT', 'SA', 150, 'BA1'],
-  ['Aiden Markram', 'BAT', 'SA', 150, 'BA1'],
-  ['Devon Conway', 'BAT', 'NZ', 150, 'BA1'],
-  ['Kane Williamson', 'BAT', 'NZ', 150, 'BA1'],
-  ['Rajat Patidar', 'BAT', 'IND', 100, 'BA1'],
-  ['Shimron Hetmyer', 'BAT', 'WI', 150, 'BA1'],
-  ['Tim David', 'BAT', 'AUS', 150, 'BA1'],
-  ['Jake Fraser-McGurk', 'BAT', 'AUS', 150, 'BA1'],
-  ['Tristan Stubbs', 'BAT', 'SA', 150, 'BA1'],
-  // Capped all-rounders
-  ['Marcus Stoinis', 'AR', 'AUS', 200, 'AL1'],
-  ['Glenn Maxwell', 'AR', 'AUS', 200, 'AL1'],
-  ['Liam Livingstone', 'AR', 'ENG', 200, 'AL1'],
-  ['Sam Curran', 'AR', 'ENG', 200, 'AL1'],
-  ['Mitchell Marsh', 'AR', 'AUS', 200, 'AL1'],
-  ['Cameron Green', 'AR', 'AUS', 200, 'AL1'],
-  ['Washington Sundar', 'AR', 'IND', 150, 'AL1'],
-  ['Shivam Dube', 'AR', 'IND', 150, 'AL1'],
-  ['Nitish Kumar Reddy', 'AR', 'IND', 150, 'AL1'],
-  ['Venkatesh Iyer', 'AR', 'IND', 150, 'AL1'],
-  ['Krunal Pandya', 'AR', 'IND', 100, 'AL1'],
-  ['Rachin Ravindra', 'AR', 'NZ', 150, 'AL1'],
-  ['Azmatullah Omarzai', 'AR', 'AFG', 150, 'AL1'],
-  ['Marco Jansen', 'AR', 'SA', 150, 'AL1'],
-  // Capped wicket-keepers
-  ['Sanju Samson', 'WK', 'IND', 200, 'WK1'],
-  ['Ishan Kishan', 'WK', 'IND', 200, 'WK1'],
-  ['MS Dhoni', 'WK', 'IND', 200, 'WK1'],
-  ['Phil Salt', 'WK', 'ENG', 200, 'WK1'],
-  ['Quinton de Kock', 'WK', 'SA', 200, 'WK1'],
-  ['Dhruv Jurel', 'WK', 'IND', 150, 'WK1'],
-  ['Jitesh Sharma', 'WK', 'IND', 100, 'WK1'],
-  ['Josh Inglis', 'WK', 'AUS', 150, 'WK1'],
-  ['Rahmanullah Gurbaz', 'WK', 'AFG', 150, 'WK1'],
-  ['Ryan Rickelton', 'WK', 'SA', 100, 'WK1'],
-  // Capped fast bowlers
-  ['Kagiso Rabada', 'PACE', 'SA', 200, 'FA1'],
-  ['Trent Boult', 'PACE', 'NZ', 200, 'FA1'],
-  ['Josh Hazlewood', 'PACE', 'AUS', 200, 'FA1'],
-  ['Mohammed Shami', 'PACE', 'IND', 200, 'FA1'],
-  ['Bhuvneshwar Kumar', 'PACE', 'IND', 200, 'FA1'],
-  ['Jofra Archer', 'PACE', 'ENG', 200, 'FA1'],
-  ['Matheesha Pathirana', 'PACE', 'SL', 200, 'FA1'],
-  ['Anrich Nortje', 'PACE', 'SA', 200, 'FA1'],
-  ['Lockie Ferguson', 'PACE', 'NZ', 200, 'FA1'],
-  ['Mark Wood', 'PACE', 'ENG', 200, 'FA1'],
-  ['Deepak Chahar', 'PACE', 'IND', 200, 'FA1'],
-  ['Prasidh Krishna', 'PACE', 'IND', 150, 'FA1'],
-  ['Harshit Rana', 'PACE', 'IND', 150, 'FA1'],
-  ['Avesh Khan', 'PACE', 'IND', 150, 'FA1'],
-  ['Harshal Patel', 'PACE', 'IND', 150, 'FA1'],
-  ['T Natarajan', 'PACE', 'IND', 150, 'FA1'],
-  ['Khaleel Ahmed', 'PACE', 'IND', 150, 'FA1'],
-  ['Mukesh Kumar', 'PACE', 'IND', 100, 'FA1'],
-  ['Mayank Yadav', 'PACE', 'IND', 100, 'FA1'],
-  // Capped spinners
-  ['Yuzvendra Chahal', 'SPIN', 'IND', 200, 'SP1'],
-  ['Varun Chakaravarthy', 'SPIN', 'IND', 200, 'SP1'],
-  ['Ravi Bishnoi', 'SPIN', 'IND', 200, 'SP1'],
-  ['Wanindu Hasaranga', 'SPIN', 'SL', 200, 'SP1'],
-  ['Adam Zampa', 'SPIN', 'AUS', 200, 'SP1'],
-  ['Adil Rashid', 'SPIN', 'ENG', 200, 'SP1'],
-  ['Noor Ahmad', 'SPIN', 'AFG', 150, 'SP1'],
-  ['Maheesh Theekshana', 'SPIN', 'SL', 150, 'SP1'],
-  ['Mujeeb Ur Rahman', 'SPIN', 'AFG', 150, 'SP1'],
-  ['Rahul Chahar', 'SPIN', 'IND', 100, 'SP1'],
-  // Batters II
-  ['Steve Smith', 'BAT', 'AUS', 200, 'BA2'],
-  ['Ben Duckett', 'BAT', 'ENG', 200, 'BA2'],
-  ['Rilee Rossouw', 'BAT', 'SA', 200, 'BA2'],
-  ['Ajinkya Rahane', 'BAT', 'IND', 150, 'BA2'],
-  ['Devdutt Padikkal', 'BAT', 'IND', 100, 'BA2'],
-  ['Nitish Rana', 'BAT', 'IND', 100, 'BA2'],
-  ['Mayank Agarwal', 'BAT', 'IND', 100, 'BA2'],
-  ['Prithvi Shaw', 'BAT', 'IND', 75, 'BA2'],
-  ['Manish Pandey', 'BAT', 'IND', 75, 'BA2'],
-  ['Rahul Tripathi', 'BAT', 'IND', 75, 'BA2'],
-  ['Dewald Brevis', 'BAT', 'SA', 75, 'BA2'],
-  ['Brandon King', 'BAT', 'WI', 75, 'BA2'],
-  ['Pathum Nissanka', 'BAT', 'SL', 75, 'BA2'],
-  ['Sarfaraz Khan', 'BAT', 'IND', 75, 'BA2'],
-  ['Karun Nair', 'BAT', 'IND', 50, 'BA2'],
-  // All-rounders II
-  ['Ben Stokes', 'AR', 'ENG', 200, 'AL2'],
-  ['Will Jacks', 'AR', 'ENG', 200, 'AL2'],
-  ['Moeen Ali', 'AR', 'ENG', 200, 'AL2'],
-  ['Mitchell Santner', 'AR', 'NZ', 200, 'AL2'],
-  ['Daryl Mitchell', 'AR', 'NZ', 200, 'AL2'],
-  ['Jason Holder', 'AR', 'WI', 200, 'AL2'],
-  ['Shardul Thakur', 'AR', 'IND', 200, 'AL2'],
-  ['Chris Woakes', 'AR', 'ENG', 200, 'AL2'],
-  ['Glenn Phillips', 'AR', 'NZ', 200, 'AL2'],
-  ['Romario Shepherd', 'AR', 'WI', 150, 'AL2'],
-  ['Kyle Mayers', 'AR', 'WI', 150, 'AL2'],
-  ['Mohammad Nabi', 'AR', 'AFG', 150, 'AL2'],
-  ['Jamie Overton', 'AR', 'ENG', 150, 'AL2'],
-  ['Sikandar Raza', 'AR', 'ZIM', 125, 'AL2'],
-  ['Shakib Al Hasan', 'AR', 'BAN', 100, 'AL2'],
-  ['Rahul Tewatia', 'AR', 'IND', 100, 'AL2'],
-  ['Shahbaz Ahmed', 'AR', 'IND', 100, 'AL2'],
-  ['Deepak Hooda', 'AR', 'IND', 75, 'AL2'],
-  ['Vijay Shankar', 'AR', 'IND', 50, 'AL2'],
-  // Wicket-keepers II
-  ['Finn Allen', 'WK', 'NZ', 200, 'WK2'],
-  ['Alex Carey', 'WK', 'AUS', 100, 'WK2'],
-  ['Tom Latham', 'WK', 'NZ', 100, 'WK2'],
-  ['Tom Banton', 'WK', 'ENG', 100, 'WK2'],
-  ['Kusal Mendis', 'WK', 'SL', 75, 'WK2'],
-  ['Shai Hope', 'WK', 'WI', 75, 'WK2'],
-  ['Litton Das', 'WK', 'BAN', 75, 'WK2'],
-  ['KS Bharat', 'WK', 'IND', 75, 'WK2'],
-  ['Johnson Charles', 'WK', 'WI', 50, 'WK2'],
-  // Fast bowlers II
-  ['Alzarri Joseph', 'PACE', 'WI', 200, 'FA2'],
-  ['Mustafizur Rahman', 'PACE', 'BAN', 200, 'FA2'],
-  ['Fazalhaq Farooqi', 'PACE', 'AFG', 200, 'FA2'],
-  ['Naveen-ul-Haq', 'PACE', 'AFG', 200, 'FA2'],
-  ['Spencer Johnson', 'PACE', 'AUS', 200, 'FA2'],
-  ['Matt Henry', 'PACE', 'NZ', 200, 'FA2'],
-  ['Jason Behrendorff', 'PACE', 'AUS', 150, 'FA2'],
-  ['Kyle Jamieson', 'PACE', 'NZ', 150, 'FA2'],
-  ['Nathan Ellis', 'PACE', 'AUS', 125, 'FA2'],
-  ['Gerald Coetzee', 'PACE', 'SA', 125, 'FA2'],
-  ['Lungi Ngidi', 'PACE', 'SA', 100, 'FA2'],
-  ['Umesh Yadav', 'PACE', 'IND', 100, 'FA2'],
-  ['Tushar Deshpande', 'PACE', 'IND', 100, 'FA2'],
-  ['Akash Deep', 'PACE', 'IND', 100, 'FA2'],
-  ['Umran Malik', 'PACE', 'IND', 75, 'FA2'],
-  ['Sandeep Sharma', 'PACE', 'IND', 75, 'FA2'],
-  ['Navdeep Saini', 'PACE', 'IND', 75, 'FA2'],
-  ['Ishant Sharma', 'PACE', 'IND', 75, 'FA2'],
-  ['Dushmantha Chameera', 'PACE', 'SL', 75, 'FA2'],
-  ['Reece Topley', 'PACE', 'ENG', 75, 'FA2'],
-  ['Josh Little', 'PACE', 'IRE', 75, 'FA2'],
-  ['Nuwan Thushara', 'PACE', 'SL', 75, 'FA2'],
-  ['Mohit Sharma', 'PACE', 'IND', 50, 'FA2'],
-  // Spinners II
-  ['Akeal Hosein', 'SPIN', 'WI', 150, 'SP2'],
-  ['Keshav Maharaj', 'SPIN', 'SA', 75, 'SP2'],
-  ['Ish Sodhi', 'SPIN', 'NZ', 75, 'SP2'],
-  ['Allah Ghazanfar', 'SPIN', 'AFG', 75, 'SP2'],
-  ['Tanveer Sangha', 'SPIN', 'AUS', 75, 'SP2'],
-  ['Rehan Ahmed', 'SPIN', 'ENG', 75, 'SP2'],
-  ['Gudakesh Motie', 'SPIN', 'WI', 75, 'SP2'],
-  ['Jeffrey Vandersay', 'SPIN', 'SL', 75, 'SP2'],
-  ['Matthew Kuhnemann', 'SPIN', 'AUS', 75, 'SP2'],
-  ['Karn Sharma', 'SPIN', 'IND', 50, 'SP2'],
-  // Uncapped Indians
-  ['Vaibhav Suryavanshi', 'BAT', 'IND', 30, 'UC'],
-  ['Priyansh Arya', 'BAT', 'IND', 30, 'UC'],
-  ['Ayush Mhatre', 'BAT', 'IND', 30, 'UC'],
-  ['Ashutosh Sharma', 'BAT', 'IND', 30, 'UC'],
-  ['Shashank Singh', 'BAT', 'IND', 30, 'UC'],
-  ['Ayush Badoni', 'BAT', 'IND', 30, 'UC'],
-  ['Nehal Wadhera', 'BAT', 'IND', 30, 'UC'],
-  ['Angkrish Raghuvanshi', 'BAT', 'IND', 30, 'UC'],
-  ['Sameer Rizvi', 'BAT', 'IND', 30, 'UC'],
-  ['Aniket Verma', 'BAT', 'IND', 30, 'UC'],
-  ['Prabhsimran Singh', 'WK', 'IND', 30, 'UC'],
-  ['Abishek Porel', 'WK', 'IND', 30, 'UC'],
-  ['Robin Minz', 'WK', 'IND', 30, 'UC'],
-  ['Ramandeep Singh', 'AR', 'IND', 30, 'UC'],
-  ['Naman Dhir', 'AR', 'IND', 30, 'UC'],
-  ['Vipraj Nigam', 'AR', 'IND', 30, 'UC'],
-  ['Musheer Khan', 'AR', 'IND', 30, 'UC'],
-  ['Yash Dayal', 'PACE', 'IND', 30, 'UC'],
-  ['Mohsin Khan', 'PACE', 'IND', 30, 'UC'],
-  ['Vijaykumar Vyshak', 'PACE', 'IND', 30, 'UC'],
-  ['Anshul Kamboj', 'PACE', 'IND', 30, 'UC'],
-  ['Akash Madhwal', 'PACE', 'IND', 30, 'UC'],
-  ['Kartik Tyagi', 'PACE', 'IND', 30, 'UC'],
-  ['Mukesh Choudhary', 'PACE', 'IND', 30, 'UC'],
-  ['Suyash Sharma', 'SPIN', 'IND', 30, 'UC'],
-  ['Digvesh Rathi', 'SPIN', 'IND', 30, 'UC'],
-  ['Vignesh Puthur', 'SPIN', 'IND', 30, 'UC'],
-];
+const POOL_RANK = { quick: 0, full: 1, mega: 2 };
+const inPool = (set, pool) => POOL_RANK[set.pool] <= (POOL_RANK[pool] ?? 0);
 
-// Player portraits (Wikipedia / Wikimedia Commons). Regenerate with: node scripts/fetch-photos.mjs
-let PHOTOS = {};
-try {
-  PHOTOS = require('./photos.json');
-} catch {
-  PHOTOS = {};
+const DB = require('./players.json');
+const SET_IDS = new Set(SETS.map((s) => s.id));
+for (const p of DB.players) {
+  if (!SET_IDS.has(p.set)) throw new Error(`players.json: ${p.name} has unknown set ${p.set}`);
 }
 
-const PLAYERS = RAW.map(([name, role, country, base, set], i) => ({
-  id: i + 1,
-  name,
-  role,
-  country,
-  base,
-  set,
-  overseas: country !== 'IND',
-  photo: PHOTOS[name] || null,
+// Full records (all fields, for the database and tools) ...
+const PLAYER_RECORDS = DB.players;
+// ... and the slim version the game and the browser use.
+const PLAYERS = DB.players.map((p) => ({
+  id: p.id,
+  name: p.name,
+  role: p.role,
+  country: p.country,
+  base: p.base,
+  set: p.set,
+  overseas: p.overseas,
+  capped: p.capped,
+  photo: p.photo,
+  iplMatches: p.ipl_matches,
+  iplTeams: p.ipl_teams,
+  iplSeasons: p.ipl_seasons.length ? [p.ipl_seasons[0], p.ipl_seasons[p.ipl_seasons.length - 1]] : [],
 }));
 
 const PLAYER_BY_ID = new Map(PLAYERS.map((p) => [p.id, p]));
 const TEAM_IDS = TEAMS.map((t) => t.id);
 
-module.exports = { TEAMS, TEAM_IDS, SETS, PLAYERS, PLAYER_BY_ID };
+module.exports = { TEAMS, TEAM_IDS, SETS, PLAYERS, PLAYER_BY_ID, PLAYER_RECORDS, inPool };
