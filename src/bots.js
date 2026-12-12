@@ -155,6 +155,10 @@ function decide(room, bot, nextBid, increment) {
   const limit = maxPrice(room, bot);
   if (nextBid > limit) return null;
   const team = room.teams[bot.teamId];
+  const player = PLAYER_BY_ID.get(c.playerId);
+  // the room's buying limits (when the host turned them on) apply to bots too
+  const allowed = (amt) => !room.bidBlocker(team, player, amt);
+  if (!allowed(nextBid)) return null;
   const style = STYLES[bot.style];
   let amount = nextBid;
   const remaining = c.endsAt - Date.now();
@@ -167,14 +171,14 @@ function decide(room, bot, nextBid, increment) {
     const steps = 1 + crypto.randomInt(bot.style === 'aggressive' ? 6 : bot.style === 'balanced' ? 4 : 2);
     for (let i = 0; i < steps; i++) {
       const up = amount + increment(amount);
-      if (up > limit * 0.8 || up > team.purse || up > nextBid + 2000) break;
+      if (up > limit * 0.8 || up > team.purse || up > nextBid + 2000 || !allowed(up)) break;
       amount = up;
     }
     delay = rand(350, 1100);
   } else {
     // getting close to the limit: think a bit longer; an aggressive bot sometimes jumps anyway
     const jump = nextBid + increment(nextBid);
-    if (c.bid != null && Math.random() < style.jump && jump <= limit && jump <= team.purse) amount = jump;
+    if (c.bid != null && Math.random() < style.jump && jump <= limit && jump <= team.purse && allowed(jump)) amount = jump;
     // a sniper's habit, or a cheap player nobody wants yet: wait for the last seconds
     const lateBid = Math.random() < style.snipe || (c.bid == null && limit < nextBid * 1.3);
     if (lateBid && remaining > 3500) delay = remaining - rand(1100, 2400);

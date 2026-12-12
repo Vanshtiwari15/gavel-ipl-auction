@@ -29,6 +29,7 @@ const SETTING_OPTIONS = {
   accelerated: [true, false],
   shuffle: [true, false],
   bots: [true, false],
+  buyRules: [false, true], // the optional team buying limits below (RULES)
 };
 
 const DEFAULT_SETTINGS = {
@@ -40,6 +41,16 @@ const DEFAULT_SETTINGS = {
   accelerated: true,
   shuffle: true,
   bots: false, // fill empty franchises with computer players when the auction starts
+  buyRules: false, // off unless the host turns them on in the lobby
+};
+
+// Team buying limits (lakhs). Checked on every bid; the browser shows the same reasons.
+const RULES = {
+  marqueeSet: 'M1', // Marquee Set 1
+  marqueeMaxSpend: 8000, // at most ₹80 Cr in total on Marquee Set 1 players
+  marqueeMaxPlayers: 8, // at most 8 Marquee Set 1 players
+  bigBuyPrice: 2500, // a buy of ₹25 Cr or more ...
+  bigBuyMax: 1, // ... only one such player per team
 };
 
 // Official-style IPL bid increments (lakhs)
@@ -73,6 +84,7 @@ class Room {
     this.timer = null;
     this.hostTimer = null;
     this.botTimers = [];
+    this.voice = new Map(); // socket id -> { memberId, muted } for voice chat (src/voice.js)
     this.resetGame();
   }
 
@@ -252,6 +264,7 @@ class Room {
     if (!target || target === m) return 'Cannot remove that player';
     this.members.delete(target.token);
     for (const sid of target.sockets) {
+      if (this.voice.delete(sid)) this.io.to(this.code).emit('voice:left', { id: sid });
       const s = this.io.sockets.sockets.get(sid);
       if (s) {
         s.emit('kicked');
@@ -326,6 +339,19 @@ class Room {
     if (team.squad.length >= this.settings.squadMax) return 'Your squad is full';
     if (player.overseas && this.overseasCount(team) >= this.settings.overseasMax) return 'Overseas slots full';
     if (amount > team.purse) return 'Not enough purse';
+    if (!this.settings.buyRules) return null;
+    if (player.set === RULES.marqueeSet) {
+      const m1 = team.squad.filter((s) => PLAYER_BY_ID.get(s.playerId).set === RULES.marqueeSet);
+      if (m1.length >= RULES.marqueeMaxPlayers) return `Marquee Set 1 limit reached (${RULES.marqueeMaxPlayers} players)`;
+      const spent = m1.reduce((a, s) => a + s.price, 0);
+      if (spent + amount > RULES.marqueeMaxSpend) {
+        const left = RULES.marqueeMaxSpend - spent;
+        return left < player.base ? 'Marquee Set 1 budget of ₹80 Cr used up' : `Marquee Set 1 budget: only ₹${left >= 100 ? +(left / 100).toFixed(2) + ' Cr' : left + ' L'} left`;
+      }
+    }
+    if (amount >= RULES.bigBuyPrice && team.squad.filter((s) => s.price >= RULES.bigBuyPrice).length >= RULES.bigBuyMax) {
+      return 'You already have a ₹25 Cr+ player';
+    }
     return null;
   }
 
@@ -676,6 +702,7 @@ class Room {
         online: m.bot ? true : m.sockets.size > 0,
         bot: !!m.bot,
         style: m.bot ? bots.STYLES[m.style].label : undefined,
+        voice: m.bot ? null : this.voiceState(m),
       })),
       teams: TEAM_IDS.map((id) => ({ ...this.teams[id], ownerId: owners[id] || null })),
       current: this.current && {
@@ -691,9 +718,19 @@ class Room {
     };
   }
 
+  // 'on', 'muted' or null: whether this person is in voice chat (from any of their tabs)
+  voiceState(m) {
+    let state = null;
+    for (const sid of m.sockets) {
+      const v = this.voice.get(sid);
+      if (v) state = v.muted && state !== 'on' ? 'muted' : 'on';
+    }
+    return state;
+  }
+
   emit() {
     this.io.to(this.code).emit('state', this.snapshot());
   }
 }
 
-module.exports = { Room, increment, DEFAULT_SETTINGS, SETTING_OPTIONS };
+module.exports = { Room, increment, DEFAULT_SETTINGS, SETTING_OPTIONS, RULES };

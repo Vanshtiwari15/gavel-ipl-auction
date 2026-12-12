@@ -112,6 +112,13 @@ To rebuild it (needs Python 3 and the Cricsheet files `ipl_json`, `2025_male_jso
 
 - Teams and sets: `src/data.js`; players and base prices: `src/players.json` (prices in lakhs, 100 = ₹1 Cr)
 - Rule options and defaults: `SETTING_OPTIONS` / `DEFAULT_SETTINGS` in `src/room.js`
+- Buying limits (optional, host turns them on in the lobby): at most ₹80 Cr and 8 players from
+  Marquee Set 1, and only one buy of ₹25 Cr or more per team. Bots follow them too. See `RULES`
+  in `src/room.js`.
+- Voice chat: the 🎙 button in the top bar (up to 12 people). Audio goes straight between
+  browsers (WebRTC); the server only passes connection messages (`src/voice.js`). A free public
+  STUN server is used. Some mobile networks block direct connections: then set a TURN relay with
+  the `TURN_URL`, `TURN_USER` and `TURN_PASS` environment variables.
 - Strategic break: after every 50 players (sold or unsold) the auction stops for 2 minutes, shows
   everyone sold so far and plays the lobby song; the host can end it early. Change with the
   `BREAK_EVERY` (players) and `BREAK_MS` (milliseconds) environment variables.

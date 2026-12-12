@@ -164,10 +164,15 @@
       you = res.you;
       localStorage.gavelRoom = res.code;
       if (location.pathname !== '/room/' + res.code) history.replaceState({}, '', '/room/' + res.code);
+      if (voiceOn) {
+        voiceOn = false; // join again with the new connection
+        joinVoice();
+      }
     });
   }
 
   function leaveLocal() {
+    if (voiceOn) leaveVoice();
     roomCode = null;
     S = null;
     you = null;
@@ -181,6 +186,7 @@
   function onEvent(e) {
     const mine = myTeamId();
     if (e.type === 'bid') {
+      if (synth) synth.cancel(); // a new bid makes the last call out of date
       const prevLeader = S?.current?.bidder;
       sfx.bid();
       if (prevLeader && prevLeader === mine && e.teamId !== mine) {
@@ -200,7 +206,7 @@
       hammer();
       const p = P.get(e.playerId);
       const t = T.get(e.teamId);
-      if (p && t) setTimeout(() => say(`Sold! ${p.name}, to ${t.name}, for ${spokenMoney(e.amount)}.`, { interrupt: true }), 350);
+      if (p && t) setTimeout(() => say(`Sold! ${p.name} to ${t.name}, ${spokenMoney(e.amount)}!`, { interrupt: true }), 350);
       if (e.teamId === mine) {
         toast(`You signed ${P.get(e.playerId).name} for ${money(e.amount)} 🎉`, 'good');
         confetti(T.get(e.teamId));
@@ -210,7 +216,7 @@
       const p = P.get(e.playerId);
       if (p) say(`${p.name}, unsold.`, { interrupt: true });
     } else if (e.type === 'break') {
-      say('Time for a strategic break! We will be back in two minutes.', { interrupt: true });
+      say('Strategic break! Back in two minutes.', { interrupt: true });
     } else if (e.type === 'round') {
       toast('⚡ Accelerated round — unsold players are back!', 'warn');
     } else if (e.type === 'finished') {
@@ -333,7 +339,7 @@
     const u = new SpeechSynthesisUtterance(text);
     if (voice) u.voice = voice;
     u.lang = voice?.lang || 'en-IN';
-    u.rate = 1.02;
+    u.rate = 1.35; // quick, like a real auctioneer: the last call must finish inside the last 5 seconds
     u.pitch = 1.1;
     synth.speak(u);
   }
@@ -422,6 +428,128 @@
     };
   }
 
+  // ---------- voice chat (WebRTC: audio goes browser to browser; the server only passes signals) ----------
+  const peers = new Map(); // other person's socket id -> { pc, audio, queued: [] }
+  let voiceOn = false;
+  let micStream = null;
+  let micMuted = false;
+
+  async function joinVoice() {
+    if (voiceOn) return;
+    if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
+      return toast('Voice chat is not supported in this browser', 'bad');
+    }
+    try {
+      micStream = micStream || (await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      }));
+    } catch (_) {
+      return toast('Microphone blocked: allow the mic for this site and try again', 'bad');
+    }
+    micStream.getAudioTracks().forEach((tr) => (tr.enabled = !micMuted));
+    const res = await emit('voice:join');
+    if (!res.ok) return;
+    voiceOn = true;
+    for (const id of res.peers) callPeer(id);
+    if (micMuted) socket.emit('voice:mute', { muted: true });
+    renderVoiceUI();
+    toast('You joined voice chat 🎙', 'good');
+  }
+
+  function leaveVoice({ keepWanted = false } = {}) {
+    if (!keepWanted && voiceOn) socket.emit('voice:leave');
+    for (const id of [...peers.keys()]) closePeer(id);
+    if (!keepWanted) {
+      voiceOn = false;
+      if (micStream) micStream.getTracks().forEach((tr) => tr.stop());
+      micStream = null;
+    }
+    renderVoiceUI();
+  }
+
+  function toggleMic() {
+    micMuted = !micMuted;
+    if (micStream) micStream.getAudioTracks().forEach((tr) => (tr.enabled = !micMuted));
+    socket.emit('voice:mute', { muted: micMuted });
+    renderVoiceUI();
+  }
+
+  function newPeer(id) {
+    const pc = new RTCPeerConnection({ iceServers: D.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }] });
+    const audio = new Audio();
+    audio.autoplay = true;
+    const entry = { pc, audio, queued: [] };
+    peers.set(id, entry);
+    if (micStream) micStream.getTracks().forEach((tr) => pc.addTrack(tr, micStream));
+    pc.onicecandidate = (e) => e.candidate && socket.emit('voice:signal', { to: id, data: { candidate: e.candidate.toJSON() } });
+    pc.ontrack = (e) => {
+      audio.srcObject = e.streams[0];
+      audio.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') {
+        closePeer(id);
+        toast('Could not connect voice with one player (their network blocks it)', 'warn');
+      }
+    };
+    return entry;
+  }
+
+  async function callPeer(id) {
+    const { pc } = newPeer(id);
+    await pc.setLocalDescription(await pc.createOffer());
+    socket.emit('voice:signal', { to: id, data: { sdp: pc.localDescription.toJSON() } });
+  }
+
+  function closePeer(id) {
+    const e = peers.get(id);
+    if (!e) return;
+    peers.delete(id);
+    try { e.pc.close(); } catch (_) {}
+    e.audio.srcObject = null;
+  }
+
+  socket.on('voice:signal', async ({ from, data }) => {
+    if (!voiceOn) return;
+    try {
+      const entry = peers.get(from) || newPeer(from);
+      const { pc } = entry;
+      if (data.sdp) {
+        await pc.setRemoteDescription(data.sdp);
+        if (data.sdp.type === 'offer') {
+          await pc.setLocalDescription(await pc.createAnswer());
+          socket.emit('voice:signal', { to: from, data: { sdp: pc.localDescription.toJSON() } });
+        }
+        for (const c of entry.queued.splice(0)) await pc.addIceCandidate(c);
+      } else if (data.candidate) {
+        if (pc.remoteDescription) await pc.addIceCandidate(data.candidate);
+        else entry.queued.push(data.candidate);
+      }
+    } catch (err) {
+      console.warn('voice signal failed', err);
+    }
+  });
+  socket.on('voice:left', ({ id }) => closePeer(id));
+  // A dropped connection ends every call; joinRoom() rejoins voice after the reconnect.
+  socket.on('disconnect', () => { if (voiceOn) leaveVoice({ keepWanted: true }); });
+
+  function renderVoiceUI() {
+    const vb = $('#voiceBtn');
+    const mb = $('#micBtn');
+    if (vb) {
+      vb.classList.toggle('on', voiceOn);
+      vb.innerHTML = voiceOn ? '📞 <span>Leave voice</span>' : '🎙 <span>Voice chat</span>';
+      vb.title = voiceOn ? 'Leave voice chat' : 'Talk with the other players';
+    }
+    if (mb) {
+      mb.classList.toggle('hidden', !voiceOn);
+      mb.classList.toggle('off', micMuted);
+      mb.textContent = micMuted ? '🔇' : '🎤';
+      mb.title = micMuted ? 'Unmute your mic' : 'Mute your mic';
+    }
+  }
+  const voiceIcon = (m) => (m.voice === 'on' ? ' <span class="vc" title="In voice chat">🎙</span>' : m.voice === 'muted' ? ' <span class="vc off" title="In voice chat, muted">🔇</span>' : '');
+
   const credits = (cls = '') => `<div class="credit-pill ${cls}"><span class="spark">✦</span> Made by <b>Vansh Tiwari</b> and <b>Ashutosh Pandey</b></div>`;
 
   // ---------- views ----------
@@ -441,6 +569,8 @@
         ${credits('in-bar')}
         ${extra || '<div class="spacer"></div>'}
         <button class="code-pill" id="codePill" title="Copy invite link"><i class="live-dot"></i>${esc(S.code)} <span>⧉</span></button>
+        <button class="voice-btn" id="voiceBtn"></button>
+        <button class="icon-btn hidden" id="micBtn"></button>
         <button class="icon-btn" id="muteBtn" title="Sound on/off">${muted ? '🔇' : '🔊'}</button>
         <button class="icon-btn" id="leaveBtn" title="Leave room">⎋</button>
         ${me() ? `<span class="me-avatar" title="${esc(me().name)}">${esc(initials(me().name).slice(0, 1))}</span>` : ''}
@@ -449,6 +579,9 @@
 
   function bindTopbar() {
     $('#codePill').onclick = copyInvite;
+    $('#voiceBtn').onclick = () => (voiceOn ? leaveVoice() : joinVoice());
+    $('#micBtn').onclick = toggleMic;
+    renderVoiceUI();
     $('#muteBtn').onclick = () => {
       muted = !muted;
       localStorage.gavelMuted = muted ? '1' : '0';
@@ -652,7 +785,13 @@
                 <label>Player pool<select class="field" data-set="pool"><option value="quick">Quick · ${quickN} stars</option><option value="full">Full · ${fullN} players</option><option value="mega">Mega · all ${D.players.length} players</option></select></label>
                 <label class="wide">Empty teams<select class="field" data-set="bots"><option value="false">Wait for all 10 friends</option><option value="true">🤖 Fill with smart bots at start</option></select></label>
                 <label>Accelerated round<select class="field" data-set="accelerated"><option value="true">On — unsold return</option><option value="false">Off</option></select></label>
+                ${D.rules ? `<label>Buying limits<select class="field" data-set="buyRules"><option value="false">Off — no limits</option><option value="true">On — limits below</option></select></label>` : ''}
               </div>
+              ${D.rules ? `<ul class="rules-list" id="rulesList">
+                <li>Max <b>${money(D.rules.marqueeMaxSpend)}</b> on Marquee Set 1 players</li>
+                <li>Max <b>${D.rules.marqueeMaxPlayers}</b> players from Marquee Set 1</li>
+                <li>Only <b>one</b> player bought for ${money(D.rules.bigBuyPrice)} or more</li>
+              </ul>` : ''}
               <div class="start-box" id="startBox"></div>
             </section>
             <section class="panel pad">
@@ -669,7 +808,7 @@
         sel.onchange = () => {
           const k = sel.dataset.set;
           let v = sel.value;
-          if (k === 'accelerated' || k === 'bots') v = v === 'true';
+          if (k === 'accelerated' || k === 'bots' || k === 'buyRules') v = v === 'true';
           else if (k !== 'pool') v = Number(v);
           emit('settings', { [k]: v });
         };
@@ -700,7 +839,7 @@
     $('#memberList').innerHTML = S.members.map((m) => `
       <li>
         <i class="dot ${m.online ? 'on' : ''}"></i>
-        <span class="nm">${esc(ownerName(m))}${m.bot ? ` <span class="muted">${esc(m.style || '')}</span>` : ''}${m.id === you ? ' <span class="muted">(you)</span>' : ''}${m.id === S.hostId ? ' 👑' : ''}</span>
+        <span class="nm">${esc(ownerName(m))}${m.bot ? ` <span class="muted">${esc(m.style || '')}</span>` : ''}${m.id === you ? ' <span class="muted">(you)</span>' : ''}${m.id === S.hostId ? ' 👑' : ''}${voiceIcon(m)}</span>
         ${m.teamId ? chip(m.teamId) : '<span class="muted" style="font-size:12px">no team</span>'}
         ${isHost() && m.id !== you ? `<button class="kick" data-kick="${m.id}" title="Remove">✕</button>` : ''}
       </li>`).join('');
@@ -717,6 +856,7 @@
       if (document.activeElement !== sel) sel.value = String(v);
       sel.disabled = !host;
     });
+    $('#rulesList')?.classList.toggle('hidden', !S.settings.buyRules);
 
     const owners = S.members.filter((m) => m.teamId).length;
     const total = D.teams.length;
@@ -933,7 +1073,7 @@
         <button class="team-row ${c && c.bidder === t.id ? 'lead' : ''} ${t.id === mine ? 'me' : ''}" data-team="${t.id}" style="--c:${info.color}">
           ${crest(t.id)}
           <span class="tr-mid">
-            <span class="tr-name"><b>${t.id}</b>${t.id === mine ? '<i class="you">(You)</i>' : ''}<i class="dot ${owner?.online ? 'on' : ''}"></i><span class="own">${owner ? esc(ownerName(owner)) : 'vacant'}</span></span>
+            <span class="tr-name"><b>${t.id}</b>${t.id === mine ? '<i class="you">(You)</i>' : ''}<i class="dot ${owner?.online ? 'on' : ''}"></i><span class="own">${owner ? esc(ownerName(owner)) : 'vacant'}</span>${owner ? voiceIcon(owner) : ''}</span>
             <span class="sub"><span>👥 ${t.squad.length}/${S.settings.squadMax}</span><span>✈ ${overseasCount(t)}/${S.settings.overseasMax}</span></span>
           </span>
           <span class="purse">${money(t.purse)}</span>
@@ -1007,6 +1147,25 @@
     if (sideTab === 'chat') renderChat();
   }
 
+  // Same buying limits as the server (src/room.js RULES): why `team` cannot bid `amount` on `p`, or null.
+  function ruleBlock(team, p, amount) {
+    const R = D.rules;
+    if (!R || !S.settings.buyRules) return null;
+    if (p.set === R.marqueeSet) {
+      const m1 = team.squad.filter((s) => P.get(s.playerId)?.set === R.marqueeSet);
+      if (m1.length >= R.marqueeMaxPlayers) return `Marquee Set 1 limit reached (${R.marqueeMaxPlayers} players)`;
+      const spent = m1.reduce((a, s) => a + s.price, 0);
+      if (spent + amount > R.marqueeMaxSpend) {
+        const left = R.marqueeMaxSpend - spent;
+        return left < p.base ? 'Marquee Set 1 budget of ₹80 Cr used up' : `Marquee Set 1 budget: only ${money(left)} left`;
+      }
+    }
+    if (amount >= R.bigBuyPrice && team.squad.filter((s) => s.price >= R.bigBuyPrice).length >= R.bigBuyMax) {
+      return 'You already have a ₹25 Cr+ player';
+    }
+    return null;
+  }
+
   // Returns { amount, reason } for my next bid.
   function bidState() {
     const c = S.current;
@@ -1021,7 +1180,9 @@
     if (team.squad.length >= S.settings.squadMax) return { reason: 'Your squad is full' };
     if (p.overseas && overseasCount(team) >= S.settings.overseasMax) return { reason: 'Overseas slots full' };
     if (amount > team.purse) return { reason: `Not enough purse (${money(team.purse)} left)` };
-    return { amount, team };
+    const rule = ruleBlock(team, p, amount);
+    if (rule) return { reason: rule };
+    return { amount, team, player: p };
   }
 
   function renderBidButton() {
@@ -1051,7 +1212,7 @@
     opts.push(a);
     opts.push(st.amount + 50);
     opts.push(st.amount + 100);
-    const uniq = [...new Set(opts)].filter((v) => v > st.amount && v <= st.team.purse).sort((x, y) => x - y);
+    const uniq = [...new Set(opts)].filter((v) => v > st.amount && v <= st.team.purse && !ruleBlock(st.team, st.player, v)).sort((x, y) => x - y);
     $('#jumps').innerHTML = uniq.map((v) => `<button data-amt="${v}">${money(v)}</button>`).join('');
     $$('#jumps [data-amt]').forEach((b) => (b.onclick = () => placeBid(Number(b.dataset.amt))));
   }
@@ -1129,7 +1290,7 @@
     if (c.status === 'bidding' && !S.paused && sec <= callAt && sec > 0 && left > 0 && lastCallKey !== callKey) {
       lastCallKey = callKey;
       const lead = c.bidder && T.get(c.bidder);
-      say(lead ? `Last chance, everyone! ${spokenMoney(c.bid)} with ${lead.name}.` : 'Last chance, everyone!', { interrupt: true });
+      say(lead ? `Last call! ${spokenMoney(c.bid)}, ${lead.name}!` : 'Last call, everyone!', { interrupt: true });
     }
     lastSec = sec;
     // re-enable the bid button after the local anti-double-click lock expires
@@ -1157,6 +1318,12 @@
         <div class="stat"><b>${team.squad.length}/${S.settings.squadMax}</b><span>Players</span></div>
         <div class="stat"><b>${overseasCount(team)}/${S.settings.overseasMax}</b><span>Overseas</span></div>
       </div>
+      ${D.rules && S.settings.buyRules ? (() => {
+        const R = D.rules;
+        const m1 = team.squad.filter((s) => P.get(s.playerId)?.set === R.marqueeSet);
+        const big = team.squad.filter((s) => s.price >= R.bigBuyPrice).length;
+        return `<div class="rule-line">Marquee Set 1: <b>${m1.length}/${R.marqueeMaxPlayers}</b> players · <b>${money(m1.reduce((a, s) => a + s.price, 0))}</b> of ${money(R.marqueeMaxSpend)} · ₹25 Cr+ buys: <b>${big}/${R.bigBuyMax}</b></div>`;
+      })() : ''}
       ${groups || '<div class="empty">No players yet</div>'}
       ${team.squad.length ? `<div class="muted" style="font-size:12px;text-align:center">Spent ${money(spent)}</div>` : ''}`;
   }

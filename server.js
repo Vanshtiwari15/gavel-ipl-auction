@@ -4,7 +4,8 @@ const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
-const { Room, DEFAULT_SETTINGS, SETTING_OPTIONS } = require('./src/room');
+const { Room, DEFAULT_SETTINGS, SETTING_OPTIONS, RULES } = require('./src/room');
+const { registerVoice } = require('./src/voice');
 const { TEAMS, SETS, PLAYERS } = require('./src/data');
 
 const PORT = process.env.PORT || 3000;
@@ -36,9 +37,20 @@ function audioTracks() {
   return { home, lobby: lobby ? `/audio/${lobby}` : home };
 }
 
+// Servers that help two browsers find each other for voice chat. A free public STUN server works
+// on most home Wi-Fi; some mobile networks also need a TURN relay, set with TURN_URL / TURN_USER /
+// TURN_PASS (comma-separate several URLs).
+function iceServers() {
+  const list = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+  if (process.env.TURN_URL) {
+    list.push({ urls: process.env.TURN_URL.split(',').map((u) => u.trim()), username: process.env.TURN_USER || '', credential: process.env.TURN_PASS || '' });
+  }
+  return list;
+}
+
 app.get('/api/data', (_req, res) => {
   res.set('Cache-Control', 'no-cache');
-  res.json({ teams: TEAMS, sets: SETS, players: PLAYERS, defaults: DEFAULT_SETTINGS, options: SETTING_OPTIONS, audio: audioTracks() });
+  res.json({ teams: TEAMS, sets: SETS, players: PLAYERS, defaults: DEFAULT_SETTINGS, options: SETTING_OPTIONS, rules: RULES, iceServers: iceServers(), audio: audioTracks() });
 });
 app.get('/room/:code', (_req, res) => res.sendFile(path.join(PUBLIC, 'index.html')));
 
@@ -78,8 +90,11 @@ io.on('connection', (socket) => {
     return { room, member };
   };
 
+  const voice = registerVoice(socket, ctx);
+
   function enter(room, token, name, cb) {
     const prev = ctx();
+    if (prev.room && prev.room !== room) voice.leave();
     if (prev.room && prev.room !== room && prev.member) prev.room.detach(prev.member, socket.id);
     if (prev.room && prev.room !== room) socket.leave(prev.room.code);
 
@@ -147,6 +162,7 @@ io.on('connection', (socket) => {
   on('chat', (r, m, p) => r.say(m, p.text));
   on('react', (r, m, p) => r.react(m, p.emoji));
   on('leave', (r, m) => {
+    voice.leave();
     socket.leave(r.code);
     socket.data.code = null;
     r.leave(m);
@@ -156,6 +172,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    voice.leave();
     const { room, member } = ctx();
     if (room && member) room.detach(member, socket.id);
   });
